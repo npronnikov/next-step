@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 620" role="img" aria-labelledby="title desc">
+  <title id="title">Семейная награда</title><desc id="desc">Системный placeholder подарка</desc>
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#082d63"/><stop offset=".55" stop-color="#174d91"/><stop offset="1" stop-color="#47207e"/></linearGradient></defs>
+  <rect width="800" height="620" rx="42" fill="url(#g)"/>
+  <circle cx="400" cy="292" r="185" fill="#041a39" opacity=".72"/>
+  <rect x="270" y="275" width="260" height="190" rx="20" fill="#1977ff" stroke="#8be9ff" stroke-width="10"/>
+  <rect x="250" y="235" width="300" height="80" rx="18" fill="#2c91ff" stroke="#8be9ff" stroke-width="10"/>
+  <rect x="375" y="235" width="50" height="230" fill="#ffc743"/>
+  <path d="M398 235c-82-8-91-101-27-98 39 2 50 55 27 98zm4 0c82-8 91-101 27-98-39 2-50 55-27 98z" fill="#9e68ff" stroke="#d7c5ff" stroke-width="8"/>
+  <text x="400" y="550" fill="#f6f9ff" font-family="system-ui, sans-serif" font-size="34" font-weight="700" text-anchor="middle">Награда</text>
+</svg>

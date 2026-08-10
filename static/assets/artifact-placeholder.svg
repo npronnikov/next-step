@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 620" role="img" aria-labelledby="title desc">
+  <title id="title">Цифровой артефакт</title><desc id="desc">Системный placeholder артефакта</desc>
+  <defs><radialGradient id="g"><stop stop-color="#2c91ff"/><stop offset=".6" stop-color="#421d79"/><stop offset="1" stop-color="#06172f"/></radialGradient></defs>
+  <rect width="800" height="620" rx="42" fill="url(#g)"/>
+  <circle cx="400" cy="290" r="185" fill="none" stroke="#49d7ff" stroke-width="6" opacity=".75"/>
+  <circle cx="400" cy="290" r="134" fill="#071d3d" stroke="#9e68ff" stroke-width="12"/>
+  <path d="M400 155l38 81 89 10-66 61 18 87-79-43-79 43 18-87-66-61 89-10z" fill="#ffc743" stroke="#fff0a8" stroke-width="9" stroke-linejoin="round"/>
+  <circle cx="400" cy="290" r="34" fill="#49d7ff"/>
+  <text x="400" y="550" fill="#f6f9ff" font-family="system-ui, sans-serif" font-size="34" font-weight="700" text-anchor="middle">Артефакт</text>
+</svg>
