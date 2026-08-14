@@ -186,6 +186,7 @@ img { max-width: 100%; }
 
 .chat-layout { display:grid; grid-template-rows:minmax(420px,calc(100vh - 280px)) auto; overflow:hidden; }
 .chat-messages { padding:20px; overflow:auto; display:flex; flex-direction:column; gap:10px; }
+.message-date { align-self:center; padding:4px 10px; border-radius:999px; background:#0a2c56; color:#a9bdd8; font-size:12px; }
 .message { max-width:min(72%,620px); padding:11px 13px; border-radius:16px 16px 16px 4px; background:#0d396f; border:1px solid #2d67a1; align-self:flex-start; }
 .message.own { align-self:flex-end; border-radius:16px 16px 4px 16px; background:#184f95; }
 .message-meta { font-size:11px; color:#a9bdd8; margin-bottom:5px; }

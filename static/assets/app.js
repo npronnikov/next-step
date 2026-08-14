@@ -9,11 +9,15 @@ const APP = {
   activeChildId: localStorage.getItem('nextStepActiveChild') || '',
   route: '',
   ws: null,
+  wsReconnectTimer: null,
   connection: 'offline',
   refreshTimer: null,
   authTab: 'parent',
   showAllToday: false,
   currentChatConversationId: null,
+  chatLastMessageId: '',
+  realtimeConnectedOnce: false,
+  pendingDeepLink: null,
   childTodayDate: '',
   childTodayStatus: 'ALL',
   childMapSkillKey: '',
@@ -32,6 +36,7 @@ const STATUS_LABELS = {
   PAUSED: 'Приостановлено', ARCHIVED: 'Архив', PENDING: 'Ожидает решения', APPLIED: 'Применено',
   REVERSED: 'Отменено', REJECTED: 'Отклонено', WITHDRAWN: 'Отозвано', REQUESTED: 'Ожидает выдачи',
   FULFILLED: 'Выдано', COMMON: 'Обычный', RARE: 'Редкий', EPIC: 'Эпический', LEGENDARY: 'Легендарный',
+  PASSWORD_PENDING: 'Ожидает установки пароля', SENT: 'Отправлено', DELIVERED: 'Доставлено', READ: 'Прочитано',
 };
 const SKILL_ICONS = { food: '🌱', study: '🏫', courage: '🛡️', routine: '🧭', social: '⚓', calm: '🍃' };
 const SLOT_LABELS = { HEAD: 'Голова', BACK: 'Спина', HAND: 'Рука', AURA: 'Аура', COMPANION: 'Спутник', BACKGROUND: 'Фон' };
@@ -122,6 +127,20 @@ async function api(path, options = {}) {
   return payload;
 }
 
+async function apiItems(path, options = {}) {
+  const separator = path.includes('?') ? '&' : '?';
+  let nextPath = `${path}${separator}limit=${options.limit || 100}`;
+  const items = [];
+  for (let pageNumber = 0; pageNumber < (options.maxPages || 50); pageNumber += 1) {
+    const page = await api(nextPath);
+    if (Array.isArray(page)) return [...items, ...page];
+    items.push(...(page.items || []));
+    if (!page.nextCursor) return items;
+    nextPath = `${path}${separator}limit=${options.limit || 100}&cursor=${encodeURIComponent(page.nextCursor)}`;
+  }
+  throw new ApiError({ message: 'Список слишком велик для безопасной загрузки.' }, 422);
+}
+
 function setToken(token, remember = true) {
   APP.token = token || '';
   APP.remember = remember;
@@ -136,7 +155,12 @@ function clearSession(navigateToAuth = true) {
   APP.activeChildId = '';
   localStorage.removeItem('nextStepActiveChild');
   if (APP.ws) { try { APP.ws.close(); } catch {} }
+  clearTimeout(APP.wsReconnectTimer);
+  APP.wsReconnectTimer = null;
   APP.ws = null;
+  APP.realtimeConnectedOnce = false;
+  APP.currentChatConversationId = null;
+  APP.chatLastMessageId = '';
   APP.connection = 'offline';
   if (navigateToAuth) renderAuth('parent');
 }
@@ -290,8 +314,9 @@ async function loadBootstrap() {
   const query = APP.session.role === 'PARENT' && APP.activeChildId ? `?activeChildId=${encodeURIComponent(APP.activeChildId)}` : '';
   APP.bootstrap = await api(`/bootstrap${query}`);
   if (APP.session.role === 'PARENT') {
-    APP.activeChildId = APP.bootstrap.child.id;
-    localStorage.setItem('nextStepActiveChild', APP.activeChildId);
+    APP.activeChildId = APP.bootstrap.child?.id || '';
+    if (APP.activeChildId) localStorage.setItem('nextStepActiveChild', APP.activeChildId);
+    else localStorage.removeItem('nextStepActiveChild');
   }
 }
 function scheduleRefresh() {
@@ -302,23 +327,40 @@ function scheduleRefresh() {
 }
 function connectRealtime() {
   if (!APP.token) return;
+  clearTimeout(APP.wsReconnectTimer);
+  APP.wsReconnectTimer = null;
   if (APP.ws) { try { APP.ws.close(); } catch {} }
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   APP.connection = 'reconnecting';
   updateConnection();
-  const ws = new WebSocket(`${protocol}//${location.host}/ws?token=${encodeURIComponent(APP.token)}`);
+  const ws = new WebSocket(`${protocol}//${location.host}/ws`);
   APP.ws = ws;
-  ws.addEventListener('open', () => { APP.connection = 'connected'; updateConnection(); });
+  ws.addEventListener('open', () => {
+    APP.connection = 'connected'; updateConnection();
+    if (APP.realtimeConnectedOnce) void syncChatAfterReconnect();
+    APP.realtimeConnectedOnce = true;
+  });
   ws.addEventListener('message', event => {
     if (event.data === 'pong') return;
     scheduleRefresh();
   });
   ws.addEventListener('close', () => {
+    if (APP.ws !== ws) return;
     APP.connection = navigator.onLine ? 'reconnecting' : 'offline';
     updateConnection();
-    if (APP.token) setTimeout(connectRealtime, 2000);
+    if (APP.token) APP.wsReconnectTimer=setTimeout(connectRealtime, 2000);
   });
-  ws.addEventListener('error', () => { APP.connection = 'offline'; updateConnection(); });
+  ws.addEventListener('error', () => { if(APP.ws!==ws)return;APP.connection = 'offline'; updateConnection(); });
+}
+async function syncChatAfterReconnect() {
+  if (!APP.currentChatConversationId || !APP.chatLastMessageId) return;
+  try {
+    const page = await api(`/conversations/${APP.currentChatConversationId}/messages?after=${encodeURIComponent(APP.chatLastMessageId)}&limit=100`);
+    if (page.items?.length) scheduleRefresh();
+  } catch (error) {
+    console.warn('Не удалось проверить новые сообщения после reconnect', error);
+    scheduleRefresh();
+  }
 }
 function updateConnection() {
   const el = document.querySelector('.connection');
@@ -449,6 +491,7 @@ function renderShell() {
 }
 
 function unreadNotificationsCount() {
+  if(APP.bootstrap?.counts?.unreadNotifications!==undefined)return Number(APP.bootstrap.counts.unreadNotifications||0);
   return Number(APP.bootstrap?.counts?.pendingAssignments || 0) + Number(APP.bootstrap?.counts?.pendingRuleRequests || 0) + Number(APP.bootstrap?.counts?.pendingOrders || 0) + Number(APP.bootstrap?.counts?.unreadChat || 0);
 }
 function updateTopbar() {
@@ -472,13 +515,24 @@ function openChangePassword() {
 }
 
 async function openNotifications() {
-  openDialog({ title: 'Уведомления', body: `<div id="notifications-list">${skeleton(2)}</div>`, footer: '<button class="btn btn-ghost" data-read-all>Прочитать все</button>', onOpen: async (wrapper) => {
+  openDialog({ title: 'Уведомления', body: `<div id="notifications-list">${skeleton(2)}</div>`, footer: '<button class="btn btn-ghost" data-read-all>Прочитать все</button>', onOpen: async (wrapper, close) => {
     const list = wrapper.querySelector('#notifications-list');
     try {
-      const items = await api('/notifications');
+      const items = await apiItems('/notifications');
       list.innerHTML = items.length ? `<div class="notification-list">${items.map(item => `<button class="notification-item ${item.readAt ? '' : 'unread'}" data-notification-id="${attr(item.id)}" data-target="${attr(item.target || '')}"><strong>${escapeHtml(item.title)}</strong><div>${escapeHtml(item.body)}</div><small>${formatDate(item.createdAt, true)}</small></button>`).join('')}</div>` : emptyState('🔔', 'Пока тихо', 'Новых уведомлений нет.');
-      list.querySelectorAll('[data-notification-id]').forEach(button => button.addEventListener('click', async () => { await api(`/notifications/${button.dataset.notificationId}/read`, { method: 'POST' }); button.classList.remove('unread'); }));
-      wrapper.querySelector('[data-read-all]').addEventListener('click', async () => { await api('/notifications/read-all', { method: 'POST' }); list.querySelectorAll('.unread').forEach(el => el.classList.remove('unread')); toast('Все уведомления прочитаны.'); });
+      list.querySelectorAll('[data-notification-id]').forEach(button => button.addEventListener('click', async () => {
+        await api(`/notifications/${button.dataset.notificationId}/read`, { method: 'POST' });await loadBootstrap();updateTopbar();
+        button.classList.remove('unread');
+        const target = button.dataset.target;
+        if (target) {
+          const parts = target.split('/').filter(Boolean);
+          const route = parts[1];
+          if (parts[0] === APP.session.role.toLowerCase() && NAV[APP.session.role].some(([key]) => key === route)) {
+            APP.pendingDeepLink={route,entityId:parts[2]||''};close();navigate(route);
+          }
+        }
+      }));
+      wrapper.querySelector('[data-read-all]').addEventListener('click', async () => { await api('/notifications/read-all', { method: 'POST' }); list.querySelectorAll('.unread').forEach(el => el.classList.remove('unread')); await loadBootstrap();updateTopbar();toast('Все уведомления прочитаны.'); });
     } catch (error) { list.innerHTML = emptyState('⚠️', 'Не удалось загрузить', error.message); }
   }});
 }
@@ -496,17 +550,31 @@ window.addEventListener('offline', () => { APP.connection = 'offline'; updateCon
 async function renderCurrentScreen() {
   const screen = document.querySelector('#screen');
   if (!screen || !APP.session) return;
+  if (APP.session.role === 'PARENT' && !APP.activeChildId && APP.route !== 'more') {
+    screen.innerHTML = emptyState('🧒', 'Нет активного профиля ребёнка', 'Восстановите архивный профиль или создайте новый.', '<button class="btn btn-primary" data-open-children>Открыть управление детьми</button>');
+    screen.querySelector('[data-open-children]').addEventListener('click', () => navigate('more'));
+    return;
+  }
   screen.innerHTML = skeleton(3);
   try {
     const key = `${APP.session.role}:${APP.route}`;
     const renderer = SCREENS[key] || SCREENS[`${APP.session.role}:${routeForDefault(APP.session.role)}`];
     await renderer(screen);
     await hydrateProtectedImages(screen);
+    await openPendingDeepLink();
   } catch (error) {
     console.error(error);
     screen.innerHTML = emptyState('⚠️', 'Не удалось открыть экран', error.message || 'Попробуйте снова.', '<button class="btn btn-primary" data-retry>Повторить</button>');
     screen.querySelector('[data-retry]')?.addEventListener('click', renderCurrentScreen);
   }
+}
+
+async function openPendingDeepLink(){
+  const pending=APP.pendingDeepLink;if(!pending||pending.route!==APP.route)return;APP.pendingDeepLink=null;
+  if(!pending.entityId)return;
+  if(APP.session.role==='PARENT'&&pending.route==='plan')await openParentAssignment(pending.entityId);
+  else if(APP.session.role==='CHILD'&&pending.route==='today')await openChildAssignment(pending.entityId);
+  else if(APP.session.role==='CHILD'&&pending.route==='map')await openChildSkillDetails(pending.entityId);
 }
 
 const SCREENS = {};
@@ -529,34 +597,31 @@ function assignmentCard(item, role = APP.session.role) {
 
 SCREENS['PARENT:plan'] = async function renderParentPlan(screen) {
   APP.planDate ||= APP.bootstrap?.assignments?.[0]?.dueDate || todayIso();
-  const assignments = await api(`/assignments?childId=${encodeURIComponent(APP.activeChildId)}&dateFrom=${APP.planDate}&dateTo=${APP.planDate}`);
+  const assignments = await apiItems(`/assignments?childId=${encodeURIComponent(APP.activeChildId)}&dateFrom=${APP.planDate}&dateTo=${APP.planDate}`);
   const pending = assignments.filter(item => item.status === 'SUBMITTED');
   const rest = assignments.filter(item => item.status !== 'SUBMITTED');
   const weeklyFrom = new Date(APP.planDate); weeklyFrom.setDate(weeklyFrom.getDate() - 3);
   const weeklyTo = new Date(APP.planDate); weeklyTo.setDate(weeklyTo.getDate() + 3);
-  const weekItems = await api(`/assignments?childId=${encodeURIComponent(APP.activeChildId)}&dateFrom=${weeklyFrom.toISOString().slice(0,10)}&dateTo=${weeklyTo.toISOString().slice(0,10)}`);
+  const weekItems = await apiItems(`/assignments?childId=${encodeURIComponent(APP.activeChildId)}&dateFrom=${weeklyFrom.toISOString().slice(0,10)}&dateTo=${weeklyTo.toISOString().slice(0,10)}`);
   const counts = weekItems.reduce((acc, item) => (acc[item.status] = (acc[item.status] || 0) + 1, acc), {});
-  screen.innerHTML = `${pageHeader('План', 'Задания, повторения и очередь подтверждений.', '<button class="btn btn-ghost" data-open-templates>Шаблоны</button><button class="btn btn-primary" data-create-assignment>＋ Новое задание</button>')}
+  screen.innerHTML = `${pageHeader('План', 'Задания, повторения и очередь подтверждений.', '<button class="btn btn-ghost" data-open-series>Серии</button><button class="btn btn-ghost" data-open-templates>Шаблоны</button><button class="btn btn-primary" data-create-assignment>＋ Новое задание</button>')}
     <div class="grid grid-4" style="margin-bottom:18px"><div class="stat-card"><div class="stat-label">Открыто за неделю</div><div class="stat-value">${counts.OPEN || 0}</div></div><div class="stat-card"><div class="stat-label">Ждут решения</div><div class="stat-value">${counts.SUBMITTED || 0}</div></div><div class="stat-card"><div class="stat-label">Подтверждено</div><div class="stat-value">${counts.APPROVED || 0}</div></div><div class="stat-card"><div class="stat-label">Возвращено</div><div class="stat-value">${counts.RETURNED || 0}</div></div></div>
-    <section class="panel panel-pad"><div class="form-grid-3"><div class="field"><label for="plan-date">Дата</label><input class="input" id="plan-date" type="date" value="${attr(APP.planDate)}"></div><div class="field"><label for="plan-status">Статус</label><select class="select" id="plan-status"><option value="">Все</option><option value="OPEN">Открыто</option><option value="SUBMITTED">Ждёт подтверждения</option><option value="APPROVED">Подтверждено</option><option value="RETURNED">Возвращено</option></select></div><div class="field"><span class="field-label">Быстрые действия</span><button class="btn btn-ghost" data-today>Перейти на сегодня</button></div></div></section>
+    <section class="panel panel-pad"><div class="form-grid-3"><div class="field"><label for="plan-date">Дата</label><input class="input" id="plan-date" type="date" value="${attr(APP.planDate)}"></div><div class="field"><label for="plan-status">Статус</label><select class="select" id="plan-status"><option value="">Все</option><option value="OPEN">Открыто</option><option value="SUBMITTED">Ждёт подтверждения</option><option value="APPROVED">Подтверждено</option><option value="RETURNED">Возвращено</option></select></div><div class="field"><label for="plan-skill">Скилл</label><select class="select" id="plan-skill"><option value="">Все</option>${(APP.bootstrap.skills||[]).map(skill=>`<option value="${attr(skill.key)}">${skill.icon} ${escapeHtml(skill.shortName)}</option>`).join('')}</select></div><div class="field"><label for="plan-type">Тип</label><select class="select" id="plan-type"><option value="">Все</option><option value="GENERAL">Обычные</option><option value="LADDER">Ступени лестницы</option></select></div><div class="field"><span class="field-label">Быстрые действия</span><button class="btn btn-ghost" data-today>Перейти на сегодня</button></div></div></section>
     ${pending.length ? `<section style="margin-top:20px"><h2>Ожидают подтверждения <span class="status" data-status="PENDING">${pending.length}</span></h2><div class="grid grid-2">${pending.map(item => assignmentCard(item, 'PARENT')).join('')}</div></section>` : ''}
     <section style="margin-top:20px"><h2>Задания на ${formatDate(APP.planDate)}</h2>${rest.length ? `<div class="grid grid-2" id="plan-list">${rest.map(item => assignmentCard(item, 'PARENT')).join('')}</div>` : emptyState('📅', 'На этот день заданий нет', 'Создайте один понятный следующий шаг.', '<button class="btn btn-primary" data-create-assignment>Создать задание</button>')}</section>`;
   screen.querySelector('#plan-date').addEventListener('change', event => { APP.planDate = event.target.value; renderCurrentScreen(); });
   screen.querySelector('[data-today]').addEventListener('click', () => { APP.planDate = todayIso(); renderCurrentScreen(); });
-  screen.querySelector('#plan-status').addEventListener('change', event => {
-    screen.querySelectorAll('#plan-list .assignment-card').forEach(card => {
-      const id = card.querySelector('[data-assignment-open]').dataset.assignmentOpen;
-      const item = rest.find(a => a.id === id); card.classList.toggle('hidden', Boolean(event.target.value && item.status !== event.target.value));
-    });
-  });
+  const applyPlanFilters=()=>{const status=screen.querySelector('#plan-status').value;const skill=screen.querySelector('#plan-skill').value;const type=screen.querySelector('#plan-type').value;screen.querySelectorAll('.assignment-card').forEach(card=>{const id=card.querySelector('[data-assignment-open]').dataset.assignmentOpen;const item=assignments.find(a=>a.id===id);card.classList.toggle('hidden',Boolean((status&&item.status!==status)||(skill&&item.skillKey!==skill)||(type&&item.type!==type)));});};
+  screen.querySelector('#plan-status').addEventListener('change',applyPlanFilters);screen.querySelector('#plan-skill').addEventListener('change',applyPlanFilters);screen.querySelector('#plan-type').addEventListener('change',applyPlanFilters);
   screen.querySelectorAll('[data-create-assignment]').forEach(button => button.addEventListener('click', () => openAssignmentForm()));
   screen.querySelectorAll('[data-assignment-open]').forEach(button => button.addEventListener('click', () => openParentAssignment(button.dataset.assignmentOpen)));
   screen.querySelector('[data-open-templates]').addEventListener('click', openTemplatesDialog);
+  screen.querySelector('[data-open-series]').addEventListener('click', openSeriesDialog);
 };
 
 async function openAssignmentForm(prefill = {}) {
   const skills = await api(`/children/${APP.activeChildId}/skills`);
-  const goals = await api(`/children/${APP.activeChildId}/goals?status=ACTIVE`);
+  const goals = await apiItems(`/children/${APP.activeChildId}/goals?status=ACTIVE`);
   const child = activeChild();
   openDialog({
     title: prefill.id ? 'Редактировать задание' : 'Новое задание', wide: true,
@@ -583,9 +648,17 @@ async function openAssignmentForm(prefill = {}) {
       const goalSelect = form.querySelector('#assignment-goal');
       const stepSelect = form.querySelector('#assignment-step');
       const recurrence = form.querySelector('#assignment-recurrence');
+      type.value = prefill.type || 'GENERAL';
+      if (prefill.skillKey) skill.value = prefill.skillKey;
+      form.elements.priority.value = prefill.priority || 'NORMAL';
+      form.elements.evidenceMode.value = prefill.evidenceMode || 'NONE';
+      recurrence.value = prefill.recurrence?.kind || prefill.recurrenceKind || 'NONE';
+      form.elements.untilDate.value = prefill.recurrence?.untilDate || prefill.untilDate || form.elements.untilDate.value;
+      form.elements.requiresApproval.checked = prefill.requiresApproval ?? true;
       const refreshGoals = () => {
         const filtered = goals.filter(goal => goal.skillKey === skill.value && goal.status === 'ACTIVE');
         goalSelect.innerHTML = filtered.map(goal => `<option value="${goal.id}">${escapeHtml(goal.name)}</option>`).join('');
+        if (prefill.goalId && filtered.some(goal => goal.id === prefill.goalId)) goalSelect.value = prefill.goalId;
         refreshSteps();
       };
       const refreshSteps = () => {
@@ -594,6 +667,10 @@ async function openAssignmentForm(prefill = {}) {
         const currentId = goal.progress.currentStepId;
         const currentOrder = goal.steps.find(s => s.id === currentId)?.order ?? goal.steps.length;
         stepSelect.innerHTML = goal.steps.filter(step => step.order <= currentOrder && !step.isCompleted).map(step => `<option value="${step.id}" data-xp="${step.suggestedXp}" data-stars="${step.suggestedStars}">${step.order + 1}. ${escapeHtml(step.title)}</option>`).join('');
+        if (prefill.ladderStepId && goal.steps.some(step => step.id === prefill.ladderStepId)) stepSelect.value = prefill.ladderStepId;
+        applyStepDefaults();
+      };
+      const applyStepDefaults = () => {
         const option = stepSelect.selectedOptions[0]; if (option) { form.elements.xpReward.value = option.dataset.xp; form.elements.starsReward.value = option.dataset.stars; if (!form.elements.title.value) form.elements.title.value = option.textContent.replace(/^\d+\.\s*/, ''); }
       };
       const updateConditional = () => {
@@ -604,8 +681,12 @@ async function openAssignmentForm(prefill = {}) {
         updateSummary();
       };
       const updateSummary = () => { wrapper.querySelector('#assignment-summary').textContent = `${child.displayName} · ${form.elements.dueDate.value || 'без даты'} · ${skill.selectedOptions[0]?.textContent || ''} · +${form.elements.xpReward.value || 0} XP · +${form.elements.starsReward.value || 0} ⭐ · ${form.elements.requiresApproval.checked ? 'после подтверждения' : 'автозачёт'}`; };
-      type.addEventListener('change', updateConditional); skill.addEventListener('change', refreshGoals); goalSelect.addEventListener('change', refreshSteps); stepSelect.addEventListener('change', refreshSteps); recurrence.addEventListener('change', updateConditional); form.elements.saveAsTemplate.addEventListener('change', updateConditional); form.addEventListener('input', updateSummary);
-      refreshGoals(); updateConditional();
+      type.addEventListener('change', updateConditional); skill.addEventListener('change', refreshGoals); goalSelect.addEventListener('change', refreshSteps); stepSelect.addEventListener('change', applyStepDefaults); recurrence.addEventListener('change', updateConditional); form.elements.saveAsTemplate.addEventListener('change', updateConditional); form.addEventListener('input', updateSummary);
+      refreshGoals();
+      if (prefill.xpReward) form.elements.xpReward.value = prefill.xpReward;
+      if (prefill.starsReward) form.elements.starsReward.value = prefill.starsReward;
+      if (Array.isArray(prefill.recurrence?.weekdays)) form.querySelectorAll('[name="weekday"]').forEach(input => { input.checked = prefill.recurrence.weekdays.includes(Number(input.value)); });
+      updateConditional();
       form.addEventListener('submit', async event => {
         event.preventDefault(); const values = formValues(form); const submit = form.querySelector('[type="submit"]'); submit.disabled = true;
         const weekdays = Array.from(form.querySelectorAll('[name="weekday"]:checked')).map(input => Number(input.value));
@@ -619,7 +700,14 @@ async function openAssignmentForm(prefill = {}) {
           recurrence: { kind: values.recurrenceKind, untilDate: values.recurrenceKind === 'NONE' ? undefined : values.untilDate, weekdays },
           saveAsTemplate: values.saveAsTemplate, templateName: values.saveAsTemplate ? values.templateName : undefined,
         };
-        try { await api('/assignments', { method: 'POST', body, idempotent: true }); close(); toast('Задание создано.'); await loadBootstrap(); renderCurrentScreen(); updateTopbar(); }
+        try {
+          if (prefill.id) {
+            await api(`/assignments/${prefill.id}`, { method: 'PATCH', body: { title: body.title, details: body.details, completionCriterion: body.completionCriterion, dueDate: body.dueDate, dueTime: body.dueTime, estimateMinutes: body.estimateMinutes, priority: body.priority, xpReward: body.xpReward, starsReward: body.starsReward, expectedRevision: prefill.revision } });
+          } else {
+            await api('/assignments', { method: 'POST', body, idempotent: true });
+          }
+          close(); toast(prefill.id ? 'Задание обновлено.' : 'Задание создано.'); await loadBootstrap(); renderCurrentScreen(); updateTopbar();
+        }
         catch (error) { showFormErrors(form, error); } finally { submit.disabled = false; }
       });
     }
@@ -633,7 +721,7 @@ async function openParentAssignment(id) {
   const filesHtml = latest?.files?.length ? `<div class="grid grid-3">${latest.files.map(file => `<div>${filePreview(file)}<div class="card-subtitle">${escapeHtml(file.originalName)}</div></div>`).join('')}</div>` : '<p class="card-subtitle">Файлы не приложены.</p>';
   let actions = '';
   if (item.status === 'SUBMITTED') actions = '<button class="btn btn-danger" data-return>Вернуть</button><button class="btn btn-success" data-approve>Подтвердить и начислить</button>';
-  else if (['OPEN','RETURNED','DECLINED'].includes(item.status)) actions = '<button class="btn btn-danger" data-cancel>Отменить</button><button class="btn btn-ghost" data-skip>Пропустить</button><button class="btn btn-primary" data-reschedule>Перенести</button>';
+  else if (['OPEN','RETURNED','DECLINED'].includes(item.status)) actions = '<button class="btn btn-ghost" data-edit-assignment>Редактировать</button><button class="btn btn-danger" data-cancel>Отменить</button><button class="btn btn-ghost" data-skip>Пропустить</button><button class="btn btn-primary" data-reschedule>Перенести</button>';
   openDialog({ title: item.title, wide: true, body: `<div class="stack"><div class="meta-row">${statusChip(item.status)}${rewardPills(item.xpReward,item.starsReward)}<span>${escapeHtml(item.skill.name)}</span></div><div class="panel panel-pad"><h3>Что нужно сделать</h3><p>${escapeHtml(item.details || 'Без дополнительных подробностей')}</p><strong>Критерий</strong><p>${escapeHtml(item.completionCriterion)}</p></div>${item.goal ? `<div class="panel panel-pad"><strong>Цель:</strong> ${escapeHtml(item.goal.name)}<br><strong>Ступень:</strong> ${escapeHtml(item.ladderStep?.title || '')}</div>` : ''}<div class="panel panel-pad"><h3>Последняя отправка</h3><p>${escapeHtml(latest?.childComment || 'Комментария нет.')}</p>${filesHtml}</div></div>`, footer: actions, onOpen(wrapper, close) {
     wrapper.querySelector('[data-approve]')?.addEventListener('click', async () => {
       const comment = prompt('Комментарий взрослого (необязательно):', '') ?? ''; try { await api(`/assignments/${id}/approve`, { method:'POST', body:{comment}, idempotent:true }); close(); toast('Задание подтверждено.'); await loadBootstrap(); renderCurrentScreen(); updateTopbar(); } catch(error) { toast(error.message,'error'); }
@@ -641,6 +729,7 @@ async function openParentAssignment(id) {
     wrapper.querySelector('[data-return]')?.addEventListener('click', async () => {
       const reason = prompt('Почему вернуть задание?'); if (!reason) return; try { await api(`/assignments/${id}/return`, { method:'POST', body:{reason}, idempotent:true }); close(); toast('Задание возвращено.'); renderCurrentScreen(); } catch(error) { toast(error.message,'error'); }
     });
+    wrapper.querySelector('[data-edit-assignment]')?.addEventListener('click', () => { close(); openAssignmentForm(item); });
     wrapper.querySelector('[data-skip]')?.addEventListener('click', async () => { if (!await confirmDialog('Пропустить задание','Награда и штраф не начисляются.','Пропустить')) return; await api(`/assignments/${id}/skip`, { method:'POST', body:{}, idempotent:true }); close(); renderCurrentScreen(); });
     wrapper.querySelector('[data-cancel]')?.addEventListener('click', async () => { if (!await confirmDialog('Отменить задание','Отмена терминальна и не создаёт штраф.','Отменить',true)) return; await api(`/assignments/${id}/cancel`, { method:'POST', body:{}, idempotent:true }); close(); renderCurrentScreen(); });
     wrapper.querySelector('[data-reschedule]')?.addEventListener('click', () => {
@@ -651,10 +740,37 @@ async function openParentAssignment(id) {
 
 async function openTemplatesDialog() {
   const templates = await api(`/assignment-templates?childId=${encodeURIComponent(APP.activeChildId)}`);
-  openDialog({ title:'Шаблоны заданий', wide:true, body: templates.length ? `<div class="grid grid-2">${templates.map(t => `<article class="card"><h3>${escapeHtml(t.name)}</h3><p>${escapeHtml(t.fields?.title || '')}</p><div class="card-actions"><button class="btn btn-primary" data-use-template="${attr(t.id)}">Создать задание</button><button class="btn btn-ghost" data-archive-template="${attr(t.id)}">В архив</button></div></article>`).join('')}</div>` : emptyState('📄','Шаблонов нет','Сохраните форму задания как шаблон.'), onOpen(wrapper,close) {
-    wrapper.querySelectorAll('[data-use-template]').forEach(button => button.addEventListener('click', () => { const t=templates.find(x=>x.id===button.dataset.useTemplate); close(); openAssignmentForm(t.fields || {}); }));
-    wrapper.querySelectorAll('[data-archive-template]').forEach(button => button.addEventListener('click', async () => { await api(`/assignment-templates/${button.dataset.archiveTemplate}/archive`, {method:'POST',idempotent:true}); button.closest('.card').remove(); toast('Шаблон архивирован.'); }));
+  const skillOptions = [...new Set(templates.map(t => t.fields?.skillKey).filter(Boolean))];
+  openDialog({ title:'Шаблоны заданий', wide:true, body: `<div class="form-grid"><div class="field"><label>Поиск</label><input class="input" data-template-search placeholder="Название шаблона или задания"></div><div class="field"><label>Скилл</label><select class="select" data-template-skill><option value="">Все</option>${skillOptions.map(key=>`<option value="${attr(key)}">${escapeHtml(key)}</option>`).join('')}</select></div></div><div id="template-list"></div>`, onOpen(wrapper,close) {
+    const list=wrapper.querySelector('#template-list');
+    const render=()=>{
+      const query=wrapper.querySelector('[data-template-search]').value.trim().toLowerCase();
+      const skill=wrapper.querySelector('[data-template-skill]').value;
+      const filtered=templates.filter(t=>(!skill||t.fields?.skillKey===skill)&&(!query||`${t.name} ${t.fields?.title||''}`.toLowerCase().includes(query)));
+      list.innerHTML=filtered.length?`<div class="grid grid-2">${filtered.map(t=>`<article class="card" data-template-card="${attr(t.id)}"><h3>${escapeHtml(t.name)}</h3><p>${escapeHtml(t.fields?.title||'')}</p><div class="meta-row"><span>${escapeHtml(t.fields?.skillKey||'Без скилла')}</span></div><div class="card-actions"><button class="btn btn-primary" data-use-template="${attr(t.id)}">Создать задание</button><button class="btn btn-ghost" data-edit-template="${attr(t.id)}">Переименовать</button><button class="btn btn-ghost" data-copy-template="${attr(t.id)}">Дублировать</button><button class="btn btn-danger" data-archive-template="${attr(t.id)}">В архив</button></div></article>`).join('')}</div>`:emptyState('📄','Ничего не найдено','Измените поиск или сохраните форму задания как шаблон.');
+      list.querySelectorAll('[data-use-template]').forEach(button=>button.addEventListener('click',()=>{const t=templates.find(x=>x.id===button.dataset.useTemplate);close();openAssignmentForm(t.fields||{});}));
+      list.querySelectorAll('[data-edit-template]').forEach(button=>button.addEventListener('click',async()=>{const t=templates.find(x=>x.id===button.dataset.editTemplate);const name=prompt('Название шаблона',t.name);if(!name?.trim())return;const updated=await api(`/assignment-templates/${t.id}`,{method:'PATCH',body:{name:name.trim(),expectedRevision:t.revision}});Object.assign(t,updated);render();toast('Шаблон обновлён.');}));
+      list.querySelectorAll('[data-copy-template]').forEach(button=>button.addEventListener('click',async()=>{const t=templates.find(x=>x.id===button.dataset.copyTemplate);const copy=await api('/assignment-templates',{method:'POST',body:{name:`${t.name} — копия`,childProfileId:t.childProfileId,fields:t.fields},idempotent:true});templates.push(copy);render();toast('Копия создана.');}));
+      list.querySelectorAll('[data-archive-template]').forEach(button=>button.addEventListener('click',async()=>{await api(`/assignment-templates/${button.dataset.archiveTemplate}/archive`,{method:'POST',idempotent:true});const index=templates.findIndex(t=>t.id===button.dataset.archiveTemplate);if(index>=0)templates.splice(index,1);render();toast('Шаблон архивирован.');}));
+    };
+    wrapper.querySelector('[data-template-search]').addEventListener('input',render);
+    wrapper.querySelector('[data-template-skill]').addEventListener('change',render);
+    render();
   }});
+}
+
+async function openSeriesDialog() {
+  const series = await apiItems(`/assignment-series?childId=${encodeURIComponent(APP.activeChildId)}`);
+  const labels={DAILY:'Ежедневно',WEEKDAYS:'По будням',WEEKLY:'Еженедельно',CUSTOM:'Свои дни'};
+  openDialog({title:'Серии заданий',wide:true,body:series.length?`<div class="grid grid-2">${series.map(item=>`<article class="card" data-series-card="${attr(item.id)}"><div class="card-head"><div style="flex:1"><h3>${escapeHtml(item.template?.title||'Серия')}</h3><div class="card-subtitle">${escapeHtml(labels[item.recurrence?.kind]||item.recurrence?.kind||'Без повторения')} · до ${formatDate(item.recurrence?.untilDate)}</div></div>${statusChip(item.status)}</div><div class="card-actions"><button class="btn btn-primary" data-edit-series="${attr(item.id)}">Редактировать</button><button class="btn btn-danger" data-archive-series="${attr(item.id)}">Завершить серию</button></div></article>`).join('')}</div>`:emptyState('🔁','Активных серий нет','Создайте задание с повторением.'),onOpen(wrapper,close){
+    wrapper.querySelectorAll('[data-edit-series]').forEach(button=>button.addEventListener('click',()=>{const item=series.find(x=>x.id===button.dataset.editSeries);close();openSeriesForm(item);}));
+    wrapper.querySelectorAll('[data-archive-series]').forEach(button=>button.addEventListener('click',async()=>{if(!await confirmDialog('Завершить серию','Уже созданные задания сохранятся.','Завершить',true))return;await api(`/assignment-series/${button.dataset.archiveSeries}/archive`,{method:'POST',idempotent:true});button.closest('.card').remove();toast('Серия завершена.');}));
+  }});
+}
+
+function openSeriesForm(item){
+  const recurrence=item.recurrence||{};const template=item.template||{};
+  openDialog({title:'Редактировать серию',body:`<form class="form" id="series-form"><div class="field"><label>Название задания</label><input class="input" name="title" value="${attr(template.title||'')}" maxlength="120" required></div><div class="form-grid"><div class="field"><label>Повторение</label><select class="select" name="kind"><option value="DAILY">Ежедневно</option><option value="WEEKDAYS">По будням</option><option value="WEEKLY">Еженедельно</option><option value="CUSTOM">Свои дни</option></select></div><div class="field"><label>До даты</label><input class="input" type="date" name="untilDate" value="${attr(recurrence.untilDate||template.dueDate)}" required></div></div><div class="field"><span class="field-label">Дни для своего расписания</span><div class="meta-row">${['Пн','Вт','Ср','Чт','Пт','Сб','Вс'].map((day,index)=>`<label class="checkbox"><input type="checkbox" name="weekday" value="${index}" ${(recurrence.weekdays||[]).map(Number).includes(index)?'checked':''}><span>${day}</span></label>`).join('')}</div></div><div class="form-grid-3"><div class="field"><label>Время</label><input class="input" type="time" name="dueTime" value="${attr(template.dueTime||'')}"></div><div class="field"><label>XP</label><input class="input" type="number" name="xpReward" min="1" max="500" value="${attr(template.xpReward||10)}"></div><div class="field"><label>Звёзды</label><input class="input" type="number" name="starsReward" min="1" max="100" value="${attr(template.starsReward||1)}"></div></div><button class="btn btn-primary" type="submit">Обновить будущие задания</button></form>`,onOpen(wrapper,close){const form=wrapper.querySelector('#series-form');form.elements.kind.value=recurrence.kind||'DAILY';form.addEventListener('submit',async event=>{event.preventDefault();const values=formValues(form);try{await api(`/assignment-series/${item.id}`,{method:'PATCH',body:{title:values.title,dueTime:values.dueTime,xpReward:Number(values.xpReward),starsReward:Number(values.starsReward),recurrence:{kind:values.kind,untilDate:values.untilDate,weekdays:Array.from(form.querySelectorAll('[name="weekday"]:checked')).map(el=>Number(el.value))},scope:'FUTURE',expectedRevision:item.revision},idempotent:true});close();toast('Серия и будущие задания обновлены.');renderCurrentScreen();}catch(error){showFormErrors(form,error);}});}});
 }
 
 SCREENS['PARENT:skills'] = async function renderParentSkills(screen) {
@@ -670,28 +786,30 @@ SCREENS['PARENT:skills'] = async function renderParentSkills(screen) {
 async function openSkillDetails(skillKey) {
   const data = await api(`/children/${APP.activeChildId}/skills/${skillKey}/progress`);
   const skill = data.skill;
-  const goalCard = goal => `<article class="card"><div class="card-head"><div class="card-icon">🪜</div><div style="flex:1"><h3 class="card-title">${escapeHtml(goal.name)}</h3><div class="card-subtitle">${escapeHtml(goal.ladderName)} · ${goal.progress.completedSteps}/${goal.progress.totalSteps} ступеней</div></div>${statusChip(goal.status)}</div><div style="margin-top:12px">${progressBar(goal.progress.progressPercent,goal.name)}</div><div class="step-list" style="margin-top:14px">${goal.progress.steps.map(step => `<div class="step ${step.isCompleted ? 'done' : step.id !== goal.progress.currentStepId ? 'future' : ''}"><div class="step-number">${step.isCompleted ? '✓' : step.order+1}</div><div><strong>${escapeHtml(step.title)}</strong><div class="card-subtitle">${step.completedRepetitions}/${step.requiredRepetitions} повторений</div></div></div>`).join('')}</div><div class="card-actions"><button class="btn btn-primary" data-task-for-goal="${goal.id}">Создать задание ступени</button><button class="btn btn-ghost" data-edit-goal="${goal.id}">Редактировать</button><button class="btn btn-danger" data-archive-goal="${goal.id}">Архивировать</button></div></article>`;
-  openDialog({ title: skill.displayName, wide:true, body:`<div class="panel panel-pad"><p>${escapeHtml(skill.description)}</p><div class="levels">${skill.levelNames.map((name,index)=>`<div class="level-node ${index+1<skill.currentLevel?'done':index+1===skill.currentLevel?'current done':''}" title="${attr(name)}">${index+1}</div>`).join('')}</div><p class="card-subtitle">Завершено ${skill.completedGoals} целей · следующий порог ${skill.nextThreshold ?? 'максимум'}</p></div><h3>В работе</h3>${data.activeGoals.length ? `<div class="grid grid-2">${data.activeGoals.map(goalCard).join('')}</div>` : emptyState('🌱','Целей пока нет','Добавьте первую цель с понятной лестницей.')}${data.completedGoals.length ? `<h3>Завершено</h3><div class="grid grid-2">${data.completedGoals.map(goalCard).join('')}</div>` : ''}`, footer:`<button class="btn btn-primary" data-add-goal>＋ Добавить цель</button>`, onOpen(wrapper,close) {
+  const goalCard = goal => `<article class="card"><div class="card-head"><div class="card-icon">🪜</div><div style="flex:1"><h3 class="card-title">${escapeHtml(goal.name)}</h3><div class="card-subtitle">${escapeHtml(goal.ladderName)} · ${goal.progress.completedSteps}/${goal.progress.totalSteps} ступеней</div></div>${statusChip(goal.status)}</div><div style="margin-top:12px">${progressBar(goal.progress.progressPercent,goal.name)}</div><div class="step-list" style="margin-top:14px">${goal.progress.steps.map(step => `<div class="step ${step.isCompleted ? 'done' : step.id !== goal.progress.currentStepId ? 'future' : ''}"><div class="step-number">${step.isCompleted ? '✓' : step.order+1}</div><div><strong>${escapeHtml(step.title)}</strong><div class="card-subtitle">${step.completedRepetitions}/${step.requiredRepetitions} повторений</div></div></div>`).join('')}</div><div class="card-actions">${goal.status==='ACTIVE'?`<button class="btn btn-primary" data-task-for-goal="${goal.id}">Создать задание ступени</button><button class="btn btn-ghost" data-edit-goal="${goal.id}">Редактировать</button><button class="btn btn-danger" data-archive-goal="${goal.id}">Архивировать</button>`:goal.status==='ARCHIVED'?`<button class="btn btn-success" data-restore-goal="${goal.id}">Восстановить</button>`:''}</div></article>`;
+  openDialog({ title: skill.displayName, wide:true, body:`<div class="panel panel-pad"><p>${escapeHtml(skill.description)}</p><div class="levels">${skill.levelNames.map((name,index)=>`<div class="level-node ${index+1<skill.currentLevel?'done':index+1===skill.currentLevel?'current done':''}" title="${attr(name)}">${index+1}</div>`).join('')}</div><p class="card-subtitle">Завершено ${skill.completedGoals} целей · следующий порог ${skill.nextThreshold ?? 'максимум'}</p></div><h3>В работе</h3>${data.activeGoals.length ? `<div class="grid grid-2">${data.activeGoals.map(goalCard).join('')}</div>` : emptyState('🌱','Целей пока нет','Добавьте первую цель с понятной лестницей.')}${data.completedGoals.length ? `<h3>Завершено</h3><div class="grid grid-2">${data.completedGoals.map(goalCard).join('')}</div>` : ''}${data.archivedGoals?.length ? `<h3>Архив</h3><div class="grid grid-2">${data.archivedGoals.map(goalCard).join('')}</div>` : ''}`, footer:`<button class="btn btn-primary" data-add-goal>＋ Добавить цель</button>`, onOpen(wrapper,close) {
     wrapper.querySelector('[data-add-goal]').addEventListener('click', async()=>{close();const skills=await api(`/children/${APP.activeChildId}/skills`);openGoalForm(skills,skillKey);});
     wrapper.querySelectorAll('[data-task-for-goal]').forEach(button=>button.addEventListener('click',()=>{const goal=data.activeGoals.find(g=>g.id===button.dataset.taskForGoal);close();const current=goal.progress.steps.find(s=>s.id===goal.progress.currentStepId);openAssignmentForm({type:'LADDER',skillKey,goalId:goal.id,ladderStepId:current?.id,title:current?.title,details:current?.instruction,completionCriterion:current?.completionCriterion,xpReward:current?.suggestedXp,starsReward:current?.suggestedStars});}));
-    wrapper.querySelectorAll('[data-edit-goal]').forEach(button=>button.addEventListener('click',()=>toast('Редактор метаданных и лестницы доступен через повторное создание в демо-срезе.','success')));
+    wrapper.querySelectorAll('[data-edit-goal]').forEach(button=>button.addEventListener('click',async()=>{const goal=await api(`/goals/${button.dataset.editGoal}`);const skills=await api(`/children/${APP.activeChildId}/skills`);close();openGoalForm(skills,goal.skillKey,goal);}));
     wrapper.querySelectorAll('[data-archive-goal]').forEach(button=>button.addEventListener('click',async()=>{if(!await confirmDialog('Архивировать цель','Прогресс сохранится, новые задания создать будет нельзя.','Архивировать',true))return;await api(`/goals/${button.dataset.archiveGoal}/archive`,{method:'POST',body:{},idempotent:true});button.closest('.card').remove();toast('Цель архивирована.');}));
+    wrapper.querySelectorAll('[data-restore-goal]').forEach(button=>button.addEventListener('click',async()=>{await api(`/goals/${button.dataset.restoreGoal}/restore`,{method:'POST',body:{},idempotent:true});close();toast('Цель восстановлена.');openSkillDetails(skillKey);}));
   }});
 }
 
 function goalStepFields(index, step = {}) {
-  return `<div class="card goal-step" data-step-index="${index}"><div class="card-head"><div class="step-number">${index+1}</div><div style="flex:1"><strong>Ступень ${index+1}</strong></div><button class="btn btn-small btn-ghost" type="button" data-step-up>↑</button><button class="btn btn-small btn-ghost" type="button" data-step-down>↓</button><button class="btn btn-small btn-danger" type="button" data-step-remove>Удалить</button></div><div class="form" style="margin-top:12px"><div class="field"><label>Название</label><input class="input" name="stepTitle" value="${attr(step.title||'')}" maxlength="100" required></div><div class="form-grid"><div class="field"><label>Инструкция ребёнку</label><textarea class="textarea" name="stepInstruction" maxlength="1000" required>${escapeHtml(step.instruction||'')}</textarea></div><div class="field"><label>Критерий готовности</label><textarea class="textarea" name="stepCriterion" maxlength="500" required>${escapeHtml(step.completionCriterion||'')}</textarea></div></div><div class="form-grid-3"><div class="field"><label>Повторений</label><input class="input" type="number" name="stepRepetitions" min="1" max="20" value="${attr(step.requiredRepetitions||1)}" required></div><div class="field"><label>Рекомендуемые XP</label><input class="input" type="number" name="stepXp" min="1" max="500" value="${attr(step.suggestedXp||15)}" required></div><div class="field"><label>Рекомендуемые звёзды</label><input class="input" type="number" name="stepStars" min="1" max="100" value="${attr(step.suggestedStars||1)}" required></div></div></div></div>`;
+  return `<div class="card goal-step" data-step-index="${index}" data-step-id="${attr(step.id || '')}"><div class="card-head"><div class="step-number">${index+1}</div><div style="flex:1"><strong>Ступень ${index+1}</strong></div><button class="btn btn-small btn-ghost" type="button" data-step-up>↑</button><button class="btn btn-small btn-ghost" type="button" data-step-down>↓</button><button class="btn btn-small btn-danger" type="button" data-step-remove>Удалить</button></div><div class="form" style="margin-top:12px"><div class="field"><label>Название</label><input class="input" name="stepTitle" value="${attr(step.title||'')}" maxlength="100" required></div><div class="form-grid"><div class="field"><label>Инструкция ребёнку</label><textarea class="textarea" name="stepInstruction" maxlength="1000" required>${escapeHtml(step.instruction||'')}</textarea></div><div class="field"><label>Критерий готовности</label><textarea class="textarea" name="stepCriterion" maxlength="500" required>${escapeHtml(step.completionCriterion||'')}</textarea></div></div><div class="form-grid-3"><div class="field"><label>Повторений</label><input class="input" type="number" name="stepRepetitions" min="1" max="20" value="${attr(step.requiredRepetitions||1)}" required></div><div class="field"><label>Рекомендуемые XP</label><input class="input" type="number" name="stepXp" min="1" max="500" value="${attr(step.suggestedXp||15)}" required></div><div class="field"><label>Рекомендуемые звёзды</label><input class="input" type="number" name="stepStars" min="1" max="100" value="${attr(step.suggestedStars||1)}" required></div></div></div></div>`;
 }
 
-function openGoalForm(skills, selectedSkill = '') {
-  let stepCounter = 1;
-  openDialog({ title:'Новая цель и лестница', wide:true, body:`<form class="form" id="goal-form"><div class="form-grid"><div class="field"><label>Скилл</label><select class="select" name="skillKey">${skills.map(skill=>`<option value="${skill.key}" ${skill.key===selectedSkill?'selected':''}>${skill.icon} ${escapeHtml(skill.shortName)}</option>`).join('')}</select></div><div class="field"><label>Название цели</label><input class="input" name="name" maxlength="80" required></div></div><div class="form-grid"><div class="field"><label>Описание</label><textarea class="textarea" name="description" maxlength="1000"></textarea></div><div class="field"><label>Заметка взрослого</label><textarea class="textarea" name="privateNote" maxlength="1000"></textarea></div></div><div class="field"><label>Название лестницы</label><input class="input" name="ladderName" value="Лестница маленьких шагов" maxlength="100" required></div><div class="card-head"><h3 style="flex:1">Ступени</h3><button class="btn btn-ghost" type="button" data-add-step>＋ Ступень</button></div><div class="stack" id="goal-steps">${goalStepFields(0)}</div><button class="btn btn-primary" type="submit">Создать цель</button></form>`, onOpen(wrapper,close) {
+function openGoalForm(skills, selectedSkill = '', goal = null) {
+  let stepCounter = goal?.steps?.length || 1;
+  const initialSteps = goal?.steps?.length ? goal.steps : [{}];
+  openDialog({ title:goal ? 'Редактировать цель и лестницу' : 'Новая цель и лестница', wide:true, body:`<form class="form" id="goal-form"><div class="form-grid"><div class="field"><label>Скилл</label><select class="select" name="skillKey" ${goal ? 'disabled' : ''}>${skills.map(skill=>`<option value="${skill.key}" ${skill.key===(goal?.skillKey || selectedSkill)?'selected':''}>${skill.icon} ${escapeHtml(skill.shortName)}</option>`).join('')}</select></div><div class="field"><label>Название цели</label><input class="input" name="name" value="${attr(goal?.name || '')}" maxlength="80" required></div></div><div class="form-grid"><div class="field"><label>Описание</label><textarea class="textarea" name="description" maxlength="1000">${escapeHtml(goal?.description || '')}</textarea></div><div class="field"><label>Заметка взрослого</label><textarea class="textarea" name="privateNote" maxlength="1000">${escapeHtml(goal?.privateNote || '')}</textarea></div></div><div class="field"><label>Название лестницы</label><input class="input" name="ladderName" value="${attr(goal?.ladderName || 'Лестница маленьких шагов')}" maxlength="100" required></div><div class="card-head"><h3 style="flex:1">Ступени</h3><button class="btn btn-ghost" type="button" data-add-step>＋ Ступень</button></div><div class="stack" id="goal-steps">${initialSteps.map((step,index)=>goalStepFields(index,step)).join('')}</div><button class="btn btn-primary" type="submit">${goal ? 'Сохранить изменения' : 'Создать цель'}</button></form>`, onOpen(wrapper,close) {
     const form=wrapper.querySelector('#goal-form'); const stepsContainer=wrapper.querySelector('#goal-steps');
     const renumber=()=>{Array.from(stepsContainer.children).forEach((el,index)=>{el.dataset.stepIndex=index;el.querySelector('.step-number').textContent=index+1;el.querySelector('strong').textContent=`Ступень ${index+1}`;});};
     const bindStep=el=>{el.querySelector('[data-step-remove]').addEventListener('click',()=>{if(stepsContainer.children.length<=1)return toast('Нужна хотя бы одна ступень.','error');el.remove();renumber();});el.querySelector('[data-step-up]').addEventListener('click',()=>{const prev=el.previousElementSibling;if(prev)stepsContainer.insertBefore(el,prev);renumber();});el.querySelector('[data-step-down]').addEventListener('click',()=>{const next=el.nextElementSibling;if(next)stepsContainer.insertBefore(next,el);renumber();});};
     stepsContainer.querySelectorAll('.goal-step').forEach(bindStep);
     wrapper.querySelector('[data-add-step]').addEventListener('click',()=>{if(stepsContainer.children.length>=20)return toast('Максимум 20 ступеней.','error');const temp=document.createElement('div');temp.innerHTML=goalStepFields(stepCounter++);const el=temp.firstElementChild;stepsContainer.appendChild(el);bindStep(el);renumber();el.querySelector('input').focus();});
-    form.addEventListener('submit',async event=>{event.preventDefault();const values=formValues(form);const steps=Array.from(stepsContainer.children).map(el=>({title:el.querySelector('[name="stepTitle"]').value,instruction:el.querySelector('[name="stepInstruction"]').value,completionCriterion:el.querySelector('[name="stepCriterion"]').value,requiredRepetitions:Number(el.querySelector('[name="stepRepetitions"]').value),suggestedXp:Number(el.querySelector('[name="stepXp"]').value),suggestedStars:Number(el.querySelector('[name="stepStars"]').value)}));const submit=form.querySelector('[type="submit"]');submit.disabled=true;try{await api(`/children/${APP.activeChildId}/goals`,{method:'POST',body:{skillKey:values.skillKey,name:values.name,description:values.description,privateNote:values.privateNote,ladderName:values.ladderName,steps},idempotent:true});close();toast('Цель создана.');await loadBootstrap();renderCurrentScreen();}catch(error){showFormErrors(form,error);}finally{submit.disabled=false;}});
+    form.addEventListener('submit',async event=>{event.preventDefault();const values=formValues(form);const steps=Array.from(stepsContainer.children).map(el=>({id:el.dataset.stepId||undefined,title:el.querySelector('[name="stepTitle"]').value,instruction:el.querySelector('[name="stepInstruction"]').value,completionCriterion:el.querySelector('[name="stepCriterion"]').value,requiredRepetitions:Number(el.querySelector('[name="stepRepetitions"]').value),suggestedXp:Number(el.querySelector('[name="stepXp"]').value),suggestedStars:Number(el.querySelector('[name="stepStars"]').value)}));const normalizedTitles=steps.map(step=>step.title.trim().toLocaleLowerCase('ru'));if(new Set(normalizedTitles).size!==normalizedTitles.length&&!confirm('В лестнице есть одинаковые названия ступеней. Всё равно сохранить?'))return;const submit=form.querySelector('[type="submit"]');submit.disabled=true;try{if(goal){await api(`/goals/${goal.id}/ladder`,{method:'PUT',body:{name:values.name,description:values.description,privateNote:values.privateNote,ladderName:values.ladderName,steps,expectedRevision:goal.revision,confirmProgressChange:true},idempotent:true});}else{await api(`/children/${APP.activeChildId}/goals`,{method:'POST',body:{skillKey:values.skillKey,name:values.name,description:values.description,privateNote:values.privateNote,ladderName:values.ladderName,steps},idempotent:true});}close();toast(goal?'Цель обновлена.':'Цель создана.');await loadBootstrap();renderCurrentScreen();}catch(error){showFormErrors(form,error);}finally{submit.disabled=false;}});
   }});
 }
 
@@ -707,8 +825,8 @@ async function openSkillConfig(skillKey) {
 SCREENS['PARENT:rules'] = async function renderParentRules(screen) {
   const [rules, violations, goals] = await Promise.all([
     api(`/rules?childId=${encodeURIComponent(APP.activeChildId)}`),
-    api(`/rule-violations?childId=${encodeURIComponent(APP.activeChildId)}`),
-    api(`/children/${APP.activeChildId}/goals`),
+    apiItems(`/rule-violations?childId=${encodeURIComponent(APP.activeChildId)}`),
+    apiItems(`/children/${APP.activeChildId}/goals`),
   ]);
   const childRules = rules.filter(rule => rule.targetRole === 'CHILD');
   const parentRules = rules.filter(rule => rule.targetRole === 'PARENT');
@@ -754,7 +872,7 @@ SCREENS['PARENT:rewards'] = async function renderParentRewards(screen) {
   const [items, artifacts, orders] = await Promise.all([
     api(`/store/items?childId=${encodeURIComponent(APP.activeChildId)}&includeHidden=true&includeArchived=true`),
     api(`/artifacts?childId=${encodeURIComponent(APP.activeChildId)}&includeHidden=true&includeArchived=true`),
-    api(`/store/orders?childId=${encodeURIComponent(APP.activeChildId)}`),
+    apiItems(`/store/orders?childId=${encodeURIComponent(APP.activeChildId)}`),
   ]);
   const tabs = `<div class="segmented" style="max-width:620px;margin-bottom:18px"><button class="${APP.rewardsTab==='items'?'active':''}" data-reward-tab="items">Реальные награды</button><button class="${APP.rewardsTab==='artifacts'?'active':''}" data-reward-tab="artifacts">Артефакты</button><button class="${APP.rewardsTab==='orders'?'active':''}" data-reward-tab="orders">Заказы</button></div>`;
   let content=''; let action='';
@@ -803,40 +921,61 @@ async function renderChatScreen(screen) {
     return;
   }
   APP.currentChatConversationId = conversation.id;
-  const page = await api(`/conversations/${conversation.id}/messages?limit=100`);
+  const page = await api(`/conversations/${conversation.id}/messages?limit=50`);
   const myRole = APP.session.role;
-  screen.innerHTML = `${pageHeader('Чат', `Диалог: ${conversation.title}`)}<section class="panel chat-layout"><div class="chat-messages" id="chat-messages">${page.items.length ? page.items.map(message=>chatMessageHtml(message,myRole)).join('') : emptyState('💬','Начните диалог','Сообщения синхронизируются без перезагрузки.')}</div><form class="chat-compose" id="chat-form"><label class="btn btn-ghost btn-icon" title="Приложить файл">📎<input class="sr-only" type="file" name="files" multiple></label><textarea class="textarea" name="text" maxlength="2000" placeholder="Сообщение…" aria-label="Сообщение"></textarea><button class="btn btn-primary btn-icon" type="submit" aria-label="Отправить">➤</button></form></section>`;
-  const container=screen.querySelector('#chat-messages');container.scrollTop=container.scrollHeight;
+  APP.chatLastMessageId=page.items.at(-1)?.id||'';
+  screen.innerHTML = `${pageHeader('Чат', `Диалог: ${conversation.title}${page.unread?` · непрочитанных: ${page.unread}`:''}`)}<section class="panel chat-layout"><button class="btn btn-ghost ${page.nextBefore?'':'hidden'}" data-load-older>Загрузить предыдущие сообщения</button><div class="chat-messages" id="chat-messages">${page.items.length ? chatMessagesHtml(page.items,myRole,page.items) : emptyState('💬','Начните диалог','Сообщения синхронизируются без перезагрузки.')}</div><div class="card-subtitle hidden" data-reply-banner></div><form class="chat-compose" id="chat-form"><input type="hidden" name="replyToMessageId"><label class="btn btn-ghost btn-icon" title="Приложить файл">📎<input class="sr-only" type="file" name="files" multiple></label><textarea class="textarea" name="text" maxlength="2000" placeholder="Сообщение…" aria-label="Сообщение"></textarea><button class="btn btn-primary btn-icon" type="submit" aria-label="Отправить">➤</button></form></section>`;
+  const container=screen.querySelector('#chat-messages');let nextBefore=page.nextBefore;let knownMessages=[...page.items];container.scrollTop=container.scrollHeight;
+  const bindMessageActions=(root=screen)=>{
+    root.querySelectorAll('[data-reply-message]:not([data-bound])').forEach(button=>{button.dataset.bound='1';button.addEventListener('click',()=>{const message=knownMessages.find(item=>item.id===button.dataset.replyMessage);const form=screen.querySelector('#chat-form');form.elements.replyToMessageId.value=message.id;const banner=screen.querySelector('[data-reply-banner]');banner.textContent=`Ответ на: ${(message.text||'файл').slice(0,100)} · нажмите, чтобы отменить`;banner.classList.remove('hidden');banner.onclick=()=>{form.elements.replyToMessageId.value='';banner.classList.add('hidden');};form.elements.text.focus();});});
+    root.querySelectorAll('[data-delete-message]:not([data-bound])').forEach(button=>{button.dataset.bound='1';button.addEventListener('click',async()=>{if(!await confirmDialog('Удалить сообщение','Удаление доступно в течение 15 минут.','Удалить',true))return;try{const updated=await api(`/messages/${button.dataset.deleteMessage}`,{method:'DELETE'});const card=button.closest('.message');card.outerHTML=chatMessageHtml(updated,myRole,knownMessages);bindMessageActions(screen);}catch(error){toast(error.message,'error');}});});
+    root.querySelectorAll('[data-hide-message]:not([data-bound])').forEach(button=>{button.dataset.bound='1';button.addEventListener('click',async()=>{const reason=prompt('Причина скрытия сообщения:');if(!reason)return;const updated=await api(`/messages/${button.dataset.hideMessage}/hide`,{method:'POST',body:{reason}});button.closest('.message').outerHTML=chatMessageHtml(updated,myRole,knownMessages);bindMessageActions(screen);toast('Сообщение скрыто от ребёнка.');});});
+  };
+  bindMessageActions();
+  screen.querySelector('[data-load-older]').addEventListener('click',async event=>{if(!nextBefore)return;const older=await api(`/conversations/${conversation.id}/messages?limit=50&before=${encodeURIComponent(nextBefore)}`);const oldHeight=container.scrollHeight;knownMessages=[...older.items,...knownMessages];container.insertAdjacentHTML('afterbegin',chatMessagesHtml(older.items,myRole,knownMessages));nextBefore=older.nextBefore;event.currentTarget.classList.toggle('hidden',!nextBefore);container.scrollTop=container.scrollHeight-oldHeight;bindMessageActions();});
   if(page.items.length){await api(`/conversations/${conversation.id}/read`,{method:'POST',body:{lastReadMessageId:page.items.at(-1).id}}).catch(()=>{});}
-  screen.querySelector('#chat-form').addEventListener('submit',async event=>{event.preventDefault();const form=event.currentTarget;const text=form.elements.text.value;const files=Array.from(form.elements.files.files);if(!text.trim()&&!files.length)return;const optimisticId=`optimistic-${uuid()}`;const optimistic={id:optimisticId,authorRole:myRole,text,fileIds:[],files:[],createdAt:new Date().toISOString()};container.insertAdjacentHTML('beforeend',chatMessageHtml(optimistic,myRole,true));container.scrollTop=container.scrollHeight;form.querySelector('[type="submit"]').disabled=true;try{const fileIds=[];for(const file of files)fileIds.push((await uploadFile(file,'CHAT_ATTACHMENT')).id);const message=await api(`/conversations/${conversation.id}/messages`,{method:'POST',body:{text,fileIds,clientMessageId:uuid()},idempotent:true});container.querySelector(`[data-message-id="${optimisticId}"]`)?.remove();container.insertAdjacentHTML('beforeend',chatMessageHtml(message,myRole));form.reset();container.scrollTop=container.scrollHeight;}catch(error){container.querySelector(`[data-message-id="${optimisticId}"]`)?.classList.add('error');toast(error.message,'error');}finally{form.querySelector('[type="submit"]').disabled=false;}});
+  screen.querySelector('#chat-form').addEventListener('submit',async event=>{event.preventDefault();const form=event.currentTarget;const text=form.elements.text.value;const files=Array.from(form.elements.files.files);const replyToMessageId=form.elements.replyToMessageId.value||null;if(!text.trim()&&!files.length)return;const optimisticId=`optimistic-${uuid()}`;const optimistic={id:optimisticId,authorRole:myRole,text,fileIds:[],files:[],replyToMessageId,deliveryStatus:'SENT',createdAt:new Date().toISOString()};container.insertAdjacentHTML('beforeend',chatMessagesHtml([optimistic],myRole,knownMessages,knownMessages.at(-1)?.createdAt?.slice(0,10)||'',true));container.scrollTop=container.scrollHeight;form.querySelector('[type="submit"]').disabled=true;try{const fileIds=[];for(const file of files)fileIds.push((await uploadFile(file,'CHAT_ATTACHMENT')).id);const message=await api(`/conversations/${conversation.id}/messages`,{method:'POST',body:{text,fileIds,replyToMessageId,clientMessageId:uuid()},idempotent:true});container.querySelector(`[data-message-id="${optimisticId}"]`)?.remove();const previousDate=knownMessages.at(-1)?.createdAt?.slice(0,10)||'';knownMessages.push(message);APP.chatLastMessageId=message.id;container.insertAdjacentHTML('beforeend',chatMessagesHtml([message],myRole,knownMessages,previousDate));form.reset();screen.querySelector('[data-reply-banner]').classList.add('hidden');bindMessageActions();container.scrollTop=container.scrollHeight;}catch(error){container.querySelector(`[data-message-id="${optimisticId}"]`)?.classList.add('error');toast(error.message,'error');}finally{form.querySelector('[type="submit"]').disabled=false;}});
 }
-function chatMessageHtml(message,myRole,optimistic=false){
+function chatMessagesHtml(items,myRole,context=items,previousDate='',optimistic=false){
+  let lastDate=previousDate;
+  return items.map(message=>{const currentDate=String(message.createdAt||'').slice(0,10);const separator=currentDate&&currentDate!==lastDate?`<div class="message-date" role="separator">${formatDate(currentDate)}</div>`:'';lastDate=currentDate;return `${separator}${chatMessageHtml(message,myRole,context,optimistic)}`;}).join('');
+}
+function chatMessageHtml(message,myRole,messages=[],optimistic=false){
   const own=message.authorRole===myRole;const files=(message.files||[]).map(file=>file.mime?.startsWith('image/')?`<a href="${attr(file.contentUrl)}" target="_blank"><img src="${attr(file.thumbnailUrl||file.contentUrl)}" alt="${attr(file.originalName)}"></a>`:`<a class="btn btn-small btn-ghost" href="${attr(file.contentUrl)}" target="_blank">📎 ${escapeHtml(file.originalName)}</a>`).join('');
-  return `<article class="message ${own?'own':''}" data-message-id="${attr(message.id)}"><div class="message-meta">${own?'Вы':message.authorRole==='PARENT'?'Взрослый':'Ребёнок'} · ${formatDate(message.createdAt,true)}${optimistic?' · отправляется…':''}</div><div class="message-text">${escapeHtml(message.text||'')}</div>${files?`<div class="message-files">${files}</div>`:''}</article>`;
+  const replied=messages.find(item=>item.id===message.replyToMessageId);const actions=optimistic||message.deletedAt?'':`<div class="card-actions"><button class="btn btn-small btn-ghost" data-reply-message="${attr(message.id)}">Ответить</button>${own?`<button class="btn btn-small btn-ghost" data-delete-message="${attr(message.id)}">Удалить</button>`:''}${myRole==='PARENT'&&!own&&!message.hiddenAt?`<button class="btn btn-small btn-ghost" data-hide-message="${attr(message.id)}">Скрыть</button>`:''}</div>`;
+  const delivery={SENT:'отправлено',DELIVERED:'доставлено',READ:'прочитано'}[message.deliveryStatus]||'отправлено';
+  return `<article class="message ${own?'own':''}" data-message-id="${attr(message.id)}"><div class="message-meta">${own?'Вы':message.authorRole==='PARENT'?'Взрослый':'Ребёнок'} · ${formatDate(message.createdAt,true)}${optimistic?' · отправляется…':own?` · ${delivery}`:''}${message.hiddenAt?' · скрыто':''}</div>${replied?`<div class="card-subtitle">↪ ${escapeHtml((replied.text||'Файл').slice(0,120))}</div>`:''}<div class="message-text">${escapeHtml(message.text||'')}</div>${files?`<div class="message-files">${files}</div>`:''}${actions}</article>`;
 }
 SCREENS['PARENT:chat']=renderChatScreen;
 SCREENS['CHILD:chat']=renderChatScreen;
 
 SCREENS['PARENT:progress']=async function renderParentProgress(screen){
-  const to=todayIso();const from=new Date();from.setDate(from.getDate()-29);const fromIso=from.toISOString().slice(0,10);
-  const [data,events]=await Promise.all([api(`/children/${APP.activeChildId}/progress?dateFrom=${fromIso}&dateTo=${to}`),api(`/children/${APP.activeChildId}/events?dateFrom=${fromIso}&dateTo=${to}&limit=80`)]);
-  screen.innerHTML=`${pageHeader('Прогресс','Сводка выбранного ребёнка без сравнений и рейтингов.')}<div class="grid grid-4"><div class="stat-card"><div class="stat-label">XP и уровень</div><div class="stat-value">${data.progress.xp}</div><div class="stat-sub">Уровень ${data.progress.level}</div>${progressBar(data.progress.percent,'Уровень персонажа')}</div><div class="stat-card"><div class="stat-label">Баланс звёзд</div><div class="stat-value">${data.progress.stars} ⭐</div><div class="stat-sub">Начислено за период: ${data.earned.stars}</div></div><div class="stat-card"><div class="stat-label">Серия дней</div><div class="stat-value">${data.streak.current} 🔥</div><div class="stat-sub">Максимум: ${data.streak.max}</div></div><div class="stat-card"><div class="stat-label">Завершённые цели</div><div class="stat-value">${data.completedGoals}</div><div class="stat-sub">Артефактов: ${data.ownedArtifacts}, надето: ${data.equippedArtifacts}</div></div></div><h2 style="margin-top:22px">Скиллы</h2><div class="grid grid-3">${data.skills.map(skill=>`<article class="card"><div class="card-head"><div class="card-icon">${skill.icon}</div><div><h3 class="card-title">${escapeHtml(skill.shortName)}</h3><div class="card-subtitle">Уровень ${skill.currentLevel} · ${skill.completedGoals} целей</div></div></div><div style="margin-top:12px">${progressBar(skill.currentLevel/5*100,skill.shortName)}</div></article>`).join('')}</div><h2 style="margin-top:22px">Задания за 30 дней</h2><div class="grid grid-4">${['OPEN','SUBMITTED','APPROVED','RETURNED'].map(status=>`<div class="stat-card"><div class="stat-label">${STATUS_LABELS[status]}</div><div class="stat-value">${data.assignmentCounts[status]||0}</div></div>`).join('')}</div><h2 style="margin-top:22px">Журнал событий</h2>${events.length?`<div class="table-wrap panel"><table class="table"><thead><tr><th>Дата</th><th>Событие</th><th>Источник</th><th>Детали</th></tr></thead><tbody>${events.map(e=>`<tr><td>${formatDate(e.occurredAt,true)}</td><td>${escapeHtml(e.title)}</td><td>${escapeHtml(e.actorRole||'Система')}</td><td><code>${escapeHtml(JSON.stringify(e.payload))}</code></td></tr>`).join('')}</tbody></table></div>`:emptyState('📊','Журнал пуст','События появятся после действий в приложении.')}`;
+  APP.progressDays||=30;APP.progressSkill||='';const to=todayIso();const from=new Date();from.setDate(from.getDate()-(APP.progressDays-1));const fromIso=from.toISOString().slice(0,10);const skillQuery=APP.progressSkill?`&skill=${encodeURIComponent(APP.progressSkill)}`:'';const eventSkillQuery=APP.progressSkill?`&skillKey=${encodeURIComponent(APP.progressSkill)}`:'';
+  const [data,events]=await Promise.all([api(`/children/${APP.activeChildId}/progress?dateFrom=${fromIso}&dateTo=${to}${skillQuery}`),apiItems(`/children/${APP.activeChildId}/events?dateFrom=${fromIso}&dateTo=${to}${eventSkillQuery}`)]);
+  screen.innerHTML=`${pageHeader('Прогресс','Сводка выбранного ребёнка без сравнений и рейтингов.')}<section class="panel panel-pad"><div class="form-grid"><div class="field"><label>Период</label><select class="select" data-progress-days><option value="7">7 дней</option><option value="30">30 дней</option><option value="90">90 дней</option><option value="365">Год</option></select></div><div class="field"><label>Скилл</label><select class="select" data-progress-skill><option value="">Все скиллы</option>${data.skills.map(skill=>`<option value="${attr(skill.key)}">${skill.icon} ${escapeHtml(skill.shortName)}</option>`).join('')}</select></div></div></section><div class="grid grid-4" style="margin-top:18px"><div class="stat-card"><div class="stat-label">XP и уровень</div><div class="stat-value">${data.progress.xp}</div><div class="stat-sub">Уровень ${data.progress.level}</div>${progressBar(data.progress.percent,'Уровень персонажа')}</div><div class="stat-card"><div class="stat-label">Баланс звёзд</div><div class="stat-value">${data.progress.stars} ⭐</div><div class="stat-sub">Начислено за период: ${data.earned.stars}</div></div><div class="stat-card"><div class="stat-label">Серия дней</div><div class="stat-value">${data.streak.current} 🔥</div><div class="stat-sub">Максимум: ${data.streak.max}</div></div><div class="stat-card"><div class="stat-label">Завершённые цели</div><div class="stat-value">${data.completedGoals}</div><div class="stat-sub">Артефактов: ${data.ownedArtifacts}, надето: ${data.equippedArtifacts}</div></div></div><h2 style="margin-top:22px">Скиллы</h2><div class="grid grid-3">${data.skills.map(skill=>`<article class="card"><div class="card-head"><div class="card-icon">${skill.icon}</div><div><h3 class="card-title">${escapeHtml(skill.shortName)}</h3><div class="card-subtitle">Уровень ${skill.currentLevel} · ${skill.completedGoals} целей</div></div></div><div style="margin-top:12px">${progressBar(skill.currentLevel/5*100,skill.shortName)}</div></article>`).join('')}</div><h2 style="margin-top:22px">Задания за ${APP.progressDays} дней</h2><div class="grid grid-4">${['OPEN','SUBMITTED','APPROVED','RETURNED'].map(status=>`<div class="stat-card"><div class="stat-label">${STATUS_LABELS[status]}</div><div class="stat-value">${data.assignmentCounts[status]||0}</div></div>`).join('')}</div><h2 style="margin-top:22px">Журнал событий</h2>${events.length?`<div class="table-wrap panel"><table class="table"><thead><tr><th>Дата</th><th>Событие</th><th>Источник</th><th>Детали</th></tr></thead><tbody>${events.map(e=>`<tr><td>${formatDate(e.occurredAt,true)}</td><td>${escapeHtml(e.title)}</td><td>${escapeHtml(e.actorRole||'Система')}</td><td><code>${escapeHtml(JSON.stringify(e.payload))}</code></td></tr>`).join('')}</tbody></table></div>`:emptyState('📊','Журнал пуст','События появятся после действий в приложении.')}`;
+  screen.querySelector('[data-progress-days]').value=String(APP.progressDays);screen.querySelector('[data-progress-skill]').value=APP.progressSkill;screen.querySelector('[data-progress-days]').addEventListener('change',event=>{APP.progressDays=Number(event.target.value);renderCurrentScreen();});screen.querySelector('[data-progress-skill]').addEventListener('change',event=>{APP.progressSkill=event.target.value;renderCurrentScreen();});
 };
 
 SCREENS['PARENT:more']=async function renderParentMore(screen){
-  const [children,household,streak]=await Promise.all([api('/children?includeArchived=true'),api('/household'),api(`/children/${APP.activeChildId}/streak`)]);
-  screen.innerHTML=`${pageHeader('Ещё','Дети, устройства, семья и настройки.','<button class="btn btn-primary" data-add-child>＋ Добавить ребёнка</button>')}<div class="split"><section><h2>Дети и устройства</h2><div class="stack">${children.map(child=>`<article class="card"><div class="card-head"><div class="card-icon">🧒</div><div style="flex:1"><h3 class="card-title">${escapeHtml(child.displayName)}</h3><div class="card-subtitle">Логин: ${escapeHtml(child.login)} · ${child.xp} XP · ${child.stars} ⭐ · уровень ${child.level}</div></div>${statusChip(child.status)}</div><div class="meta-row" style="margin-top:12px"><span>${child.openAssignments} открытых заданий</span><span>Последняя активность: ${child.lastSeenAt?formatDate(child.lastSeenAt,true):'нет'}</span></div><div class="card-actions"><button class="btn btn-primary" data-child-active="${child.id}">Открыть</button><button class="btn btn-ghost" data-password-link="${child.id}">Ссылка для пароля</button><button class="btn btn-ghost" data-devices="${child.id}">Устройства</button>${child.status==='ACTIVE'?`<button class="btn btn-danger" data-archive-child="${child.id}">Архивировать</button>`:`<button class="btn btn-success" data-restore-child="${child.id}">Восстановить</button>`}</div></article>`).join('')}</div></section><aside class="stack"><section class="panel panel-pad"><h2>Семья</h2><form class="form" id="household-form"><div class="field"><label>Название</label><input class="input" name="name" value="${attr(household.name)}"></div><div class="field"><label>Часовой пояс</label><input class="input" name="timezone" value="${attr(household.timezone)}"></div><button class="btn btn-primary" type="submit">Сохранить</button></form></section><section class="panel panel-pad"><h2>Серия дней</h2><form class="form" id="streak-form"><label class="checkbox"><input type="checkbox" name="enabled" ${streak.settings.enabled?'checked':''}><span>Серия включена</span></label><div class="field"><label>Минимум подтверждённых заданий</label><input class="input" type="number" name="minimumApprovedTasks" min="1" max="20" value="${streak.settings.minimumApprovedTasks}"></div><div class="field"><label>Льготные пропуски в месяц</label><input class="input" type="number" name="graceDaysPerMonth" min="0" max="3" value="${streak.settings.graceDaysPerMonth}"></div><label class="checkbox"><input type="checkbox" name="visibleToChild" ${streak.settings.visibleToChild?'checked':''}><span>Показывать ребёнку</span></label><button class="btn btn-primary" type="submit">Сохранить настройки серии</button></form></section><section class="panel panel-pad"><h2>Служебное</h2><div class="stack"><button class="btn btn-ghost" data-cleanup-files>Очистить временные файлы</button><button class="btn btn-danger" data-logout-more>Выйти</button></div></section></aside></div>`;
+  const [children,household,streakResult]=await Promise.all([api('/children?includeArchived=true'),api('/household'),APP.activeChildId?api(`/children/${APP.activeChildId}/streak`):Promise.resolve(null)]);const streak=streakResult||{settings:{enabled:false,minimumApprovedTasks:1,graceDaysPerMonth:0,visibleToChild:false}};
+  screen.innerHTML=`${pageHeader('Ещё','Дети, устройства, семья и настройки.','<button class="btn btn-primary" data-add-child>＋ Добавить ребёнка</button>')}<div class="split"><section><h2>Дети и устройства</h2><div class="stack">${children.map(child=>`<article class="card"><div class="card-head"><div class="card-icon">🧒</div><div style="flex:1"><h3 class="card-title">${escapeHtml(child.displayName)}</h3><div class="card-subtitle">Логин: ${escapeHtml(child.login)} · ${child.xp} XP · ${child.stars} ⭐ · уровень ${child.level}</div></div>${statusChip(child.accountStatus||child.status)}</div><div class="meta-row" style="margin-top:12px"><span>${child.openAssignments} открытых заданий</span><span>${child.passwordConfigured?'Пароль настроен':'⚠️ Пароль ещё не установлен'}</span><span>Последняя активность: ${child.lastSeenAt?formatDate(child.lastSeenAt,true):'нет'}</span></div><div class="card-actions"><button class="btn btn-primary" data-child-active="${child.id}">Открыть</button><button class="btn btn-ghost" data-edit-child="${child.id}">Редактировать</button><button class="btn btn-ghost" data-password-link="${child.id}">Ссылка для пароля</button><button class="btn btn-ghost" data-devices="${child.id}">Устройства</button>${child.status==='ACTIVE'?`<button class="btn btn-danger" data-archive-child="${child.id}">Архивировать</button>`:`<button class="btn btn-success" data-restore-child="${child.id}">Восстановить</button>`}</div></article>`).join('')}</div></section><aside class="stack"><section class="panel panel-pad"><h2>Семья</h2><form class="form" id="household-form"><div class="field"><label>Название</label><input class="input" name="name" value="${attr(household.name)}"></div><div class="field"><label>Часовой пояс</label><input class="input" name="timezone" value="${attr(household.timezone)}"></div><button class="btn btn-primary" type="submit">Сохранить</button></form></section><section class="panel panel-pad"><h2>Серия дней</h2><form class="form" id="streak-form"><label class="checkbox"><input type="checkbox" name="enabled" ${streak.settings.enabled?'checked':''}><span>Серия включена</span></label><div class="field"><label>Минимум подтверждённых заданий</label><input class="input" type="number" name="minimumApprovedTasks" min="1" max="20" value="${streak.settings.minimumApprovedTasks}"></div><div class="field"><label>Льготные пропуски в месяц</label><input class="input" type="number" name="graceDaysPerMonth" min="0" max="3" value="${streak.settings.graceDaysPerMonth}"></div><label class="checkbox"><input type="checkbox" name="visibleToChild" ${streak.settings.visibleToChild?'checked':''}><span>Показывать ребёнку</span></label><button class="btn btn-primary" type="submit">Сохранить настройки серии</button></form></section><section class="panel panel-pad"><h2>Служебное</h2><div class="stack"><button class="btn btn-ghost" data-cleanup-files>Очистить временные файлы</button><button class="btn btn-danger" data-logout-more>Выйти</button></div></section></aside></div>`;
   screen.querySelector('[data-add-child]').addEventListener('click',openAddChild);
+  if(!APP.activeChildId)screen.querySelector('#streak-form').innerHTML=emptyState('🧒','Нет активного профиля','Сначала восстановите профиль или создайте новый.');
   screen.querySelectorAll('[data-child-active]').forEach(b=>b.addEventListener('click',async()=>{APP.activeChildId=b.dataset.childActive;localStorage.setItem('nextStepActiveChild',APP.activeChildId);await loadBootstrap();toast('Активный ребёнок изменён.');renderShell();}));
   screen.querySelectorAll('[data-password-link]').forEach(b=>b.addEventListener('click',()=>openPasswordLink(b.dataset.passwordLink)));
+  screen.querySelectorAll('[data-edit-child]').forEach(b=>b.addEventListener('click',()=>openEditChild(children.find(child=>child.id===b.dataset.editChild))));
   screen.querySelectorAll('[data-devices]').forEach(b=>b.addEventListener('click',()=>openDevices(b.dataset.devices)));
-  screen.querySelectorAll('[data-archive-child]').forEach(b=>b.addEventListener('click',async()=>{if(!await confirmDialog('Архивировать профиль','Сессии ребёнка будут отозваны, новые задания закрыты.','Архивировать',true))return;try{await api(`/children/${b.dataset.archiveChild}/archive`,{method:'POST',body:{confirmation:true}});toast('Профиль архивирован.');renderCurrentScreen();}catch(e){toast(e.message,'error');}}));
+  screen.querySelectorAll('[data-archive-child]').forEach(b=>b.addEventListener('click',async()=>{if(!await confirmDialog('Архивировать профиль','Сессии ребёнка будут отозваны, новые задания закрыты.','Архивировать',true))return;try{await api(`/children/${b.dataset.archiveChild}/archive`,{method:'POST',body:{confirmation:true}});}catch(e){if(e.code!=='LAST_ACTIVE_CHILD')return toast(e.message,'error');if(!await confirmDialog('Последний активный профиль','После архивирования останутся только архивные профили. Продолжить?','Архивировать последний',true))return;await api(`/children/${b.dataset.archiveChild}/archive`,{method:'POST',body:{confirmation:true,confirmLastActive:true}});}toast('Профиль архивирован.');await loadSession();renderShell();}));
   screen.querySelectorAll('[data-restore-child]').forEach(b=>b.addEventListener('click',async()=>{await api(`/children/${b.dataset.restoreChild}/restore`,{method:'POST'});renderCurrentScreen();}));
   screen.querySelector('#household-form').addEventListener('submit',async e=>{e.preventDefault();const v=formValues(e.currentTarget);try{await api('/household',{method:'PATCH',body:{...v,expectedRevision:household.revision}});toast('Настройки семьи сохранены.');}catch(error){showFormErrors(e.currentTarget,error);}});
   screen.querySelector('#streak-form').addEventListener('submit',async e=>{e.preventDefault();const v=formValues(e.currentTarget);try{await api(`/children/${APP.activeChildId}/streak-settings`,{method:'PATCH',body:{enabled:v.enabled,minimumApprovedTasks:Number(v.minimumApprovedTasks),graceDaysPerMonth:Number(v.graceDaysPerMonth),visibleToChild:v.visibleToChild,weekdays:[0,1,2,3,4,5,6]}});toast('Настройки серии сохранены.');}catch(error){showFormErrors(e.currentTarget,error);}});
   screen.querySelector('[data-cleanup-files]').addEventListener('click',async()=>{const result=await api('/files/cleanup',{method:'POST'});toast(`Удалено файлов: ${result.removedCount}`);});
   screen.querySelector('[data-logout-more]').addEventListener('click',async()=>{await api('/auth/logout',{method:'POST'}).catch(()=>{});clearSession();});
 };
+
+function openEditChild(child){
+  openDialog({title:'Редактировать профиль ребёнка',body:`<form class="form" id="edit-child-form"><div class="field"><label>Имя</label><input class="input" name="displayName" value="${attr(child.displayName)}" maxlength="60" required></div><div class="field"><label>Короткое имя</label><input class="input" name="shortName" value="${attr(child.shortName||'')}" maxlength="30"></div><div class="field"><label>Часовой пояс</label><input class="input" name="timezone" value="${attr(child.timezone)}" required></div><div class="field"><label>Лимит главных заданий</label><input class="input" type="number" name="dailyFocusLimit" value="${attr(child.dailyFocusLimit)}" min="1" max="10"></div><button class="btn btn-primary" type="submit">Сохранить</button></form>`,onOpen(wrapper,close){const form=wrapper.querySelector('#edit-child-form');form.addEventListener('submit',async event=>{event.preventDefault();const values=formValues(form);try{await api(`/children/${child.id}`,{method:'PATCH',body:{...values,dailyFocusLimit:Number(values.dailyFocusLimit),expectedRevision:child.revision}});close();toast('Профиль обновлён.');await loadSession();renderShell();}catch(error){showFormErrors(form,error);}});}});
+}
 
 function openAddChild(){
   openDialog({title:'Добавить ребёнка',body:`<form class="form" id="add-child-form"><div class="field"><label>Имя</label><input class="input" name="displayName" maxlength="60" required></div><div class="field"><label>Короткое имя</label><input class="input" name="shortName" maxlength="30"></div><div class="field"><label>Логин</label><input class="input" name="login" pattern="[A-Za-z0-9._-]{3,32}" required></div><div class="field"><label>Часовой пояс</label><input class="input" name="timezone" value="${attr(APP.bootstrap.household.timezone)}"></div><div class="field"><label>Лимит главных заданий</label><input class="input" type="number" name="dailyFocusLimit" value="3" min="1" max="10"></div><button class="btn btn-primary" type="submit">Создать учётную запись</button></form>`,onOpen(wrapper,close){wrapper.querySelector('form').addEventListener('submit',async e=>{e.preventDefault();const v=formValues(e.currentTarget);try{await api('/children',{method:'POST',body:{...v,dailyFocusLimit:Number(v.dailyFocusLimit)}});close();toast('Профиль создан. Теперь выпустите ссылку для пароля.');await loadSession();renderShell();}catch(error){showFormErrors(e.currentTarget,error);}});}});
@@ -1127,7 +1266,7 @@ SCREENS['CHILD:today'] = async function renderChildToday(screen) {
     APP.showAllToday = false;
     APP.childTodayLastDate = APP.childTodayDate;
   }
-  const assignments = childAssignmentSort(await api(`/assignments?dateFrom=${encodeURIComponent(APP.childTodayDate)}&dateTo=${encodeURIComponent(APP.childTodayDate)}`));
+  const assignments = childAssignmentSort(await apiItems(`/assignments?dateFrom=${encodeURIComponent(APP.childTodayDate)}&dateTo=${encodeURIComponent(APP.childTodayDate)}`));
   const child = activeChild();
   const progress = APP.bootstrap.progress;
   const status = APP.childTodayStatus || 'ALL';
@@ -1354,7 +1493,7 @@ async function openChildSkillDetails(skillKey) {
   APP.childMapSkillKey = skillKey;
   const [data, assignments] = await Promise.all([
     api(`/children/${APP.activeChildId}/skills/${skillKey}/progress`),
-    api(`/assignments?skillKey=${encodeURIComponent(skillKey)}`),
+    apiItems(`/assignments?skillKey=${encodeURIComponent(skillKey)}`),
   ]);
   const skill = data.skill;
   const activeAssignments = assignments.filter(item => ['OPEN', 'RETURNED', 'SUBMITTED'].includes(item.status));
@@ -1739,7 +1878,7 @@ SCREENS['CHILD:store'] = async function renderChildStore(screen) {
   const [items, artifacts, orders, character] = await Promise.all([
     api('/store/items'),
     api('/artifacts'),
-    api('/store/orders'),
+    apiItems('/store/orders'),
     api(`/children/${APP.activeChildId}/character`),
   ]);
   const tab = APP.childStoreTab || 'rewards';
@@ -1904,7 +2043,7 @@ function openParentRuleRequest(rule) {
 }
 
 SCREENS['CHILD:rules'] = async function renderChildRules(screen) {
-  const [rules, violations] = await Promise.all([api('/rules'), api('/rule-violations')]);
+  const [rules, violations] = await Promise.all([api('/rules'), apiItems('/rule-violations')]);
   const tab = APP.childRulesTab || 'child';
   const childRules = rules.filter(rule => rule.targetRole === 'CHILD');
   const parentRules = rules.filter(rule => rule.targetRole === 'PARENT');
@@ -1996,12 +2135,12 @@ SCREENS['CHILD:path'] = async function renderChildPath(screen) {
   const query = `dateFrom=${encodeURIComponent(from)}&dateTo=${encodeURIComponent(to)}`;
   const [dashboard, achievements, events, assignments, goals, orders, violations, rules, artifacts] = await Promise.all([
     api(`/children/${APP.activeChildId}/progress?${query}`),
-    api(`/children/${APP.activeChildId}/achievements`),
-    api(`/children/${APP.activeChildId}/events?${query}&limit=100`),
-    api(`/assignments?${query}`),
-    api(`/children/${APP.activeChildId}/goals?status=COMPLETED`),
-    api('/store/orders'),
-    api('/rule-violations'),
+    apiItems(`/children/${APP.activeChildId}/achievements`),
+    apiItems(`/children/${APP.activeChildId}/events?${query}`),
+    apiItems(`/assignments?${query}`),
+    apiItems(`/children/${APP.activeChildId}/goals?status=COMPLETED`),
+    apiItems('/store/orders'),
+    apiItems('/rule-violations'),
     api('/rules'),
     api('/artifacts'),
   ]);

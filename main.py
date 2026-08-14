@@ -50,7 +50,13 @@ DB_PATH = Path(os.getenv("NEXT_STEP_DB", str(ROOT / "data" / "app.db")))
 UPLOADS_DIR = Path(os.getenv("UPLOADS_DIR", str(ROOT / "uploads")))
 TOKEN_PEPPER = os.getenv("TOKEN_PEPPER", "next-step-local-development-pepper")
 WEB_ORIGIN = os.getenv("WEB_ORIGIN", "http://127.0.0.1:8000")
+APP_ENV = os.getenv("APP_ENV", "development").lower()
+DEMO_MODE = os.getenv("NEXT_STEP_DEMO_MODE", "0") == "1"
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "1" if WEB_ORIGIN.startswith("https://") else "0") == "1"
 MAX_FILE_BYTES = 10 * 1024 * 1024
+
+if APP_ENV == "production" and TOKEN_PEPPER == "next-step-local-development-pepper":
+    raise RuntimeError("TOKEN_PEPPER must be explicitly configured in production")
 
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
@@ -301,14 +307,17 @@ class Storage:
             return json.loads(row["json"])
 
     @contextmanager
-    def mutation(self):
+    def mutation(self, auto_broadcast: bool = True):
         with self.lock:
             conn = self.connect()
+            committed_events: list[dict[str, Any]] = []
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute("SELECT json FROM app_state WHERE id=1").fetchone()
                 state = json.loads(row["json"])
+                event_count = len(state.get("events", []))
                 yield state, conn
+                committed_events = state.get("events", [])[event_count:]
                 conn.execute(
                     "UPDATE app_state SET json=?, updated_at=? WHERE id=1",
                     (json.dumps(state, ensure_ascii=False, separators=(",", ":")), iso_now()),
@@ -319,6 +328,13 @@ class Storage:
                 raise
             finally:
                 conn.close()
+            if auto_broadcast and committed_events:
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    pass
+                else:
+                    loop.create_task(broadcast_events(committed_events))
 
     def reset(self) -> None:
         with self.lock, self.connect() as conn:
@@ -532,6 +548,42 @@ def command_key_or_error(value: str | None) -> str:
     return value
 
 
+def encode_cursor(value: Any) -> str:
+    raw = json.dumps({"v": value}, ensure_ascii=False, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def decode_cursor(value: str | None) -> Any:
+    if not value:
+        return None
+    try:
+        padded = value + "=" * (-len(value) % 4)
+        return json.loads(base64.urlsafe_b64decode(padded.encode()))["v"]
+    except Exception:
+        raise AppError(422, "VALIDATION_ERROR", "Некорректный cursor.", {"cursor": "Обновите список"})
+
+
+def cursor_page(
+    items: list[dict[str, Any]],
+    cursor: str | None,
+    limit: int,
+    key: str = "id",
+) -> dict[str, Any]:
+    marker = decode_cursor(cursor)
+    start = 0
+    if marker is not None:
+        index = next((index for index, item in enumerate(items) if item.get(key) == marker), None)
+        if index is None:
+            raise AppError(422, "VALIDATION_ERROR", "Cursor устарел или не существует.", {"cursor": "Обновите список"})
+        start = index + 1
+    page = items[start : start + limit]
+    has_more = start + len(page) < len(items)
+    return {
+        "items": page,
+        "nextCursor": encode_cursor(page[-1].get(key)) if has_more and page else None,
+    }
+
+
 def run_command(
     auth: AuthContext,
     route: str,
@@ -539,7 +591,7 @@ def run_command(
     handler: Callable[[dict[str, Any], sqlite3.Connection], tuple[int, dict[str, Any]]],
 ) -> tuple[int, dict[str, Any], list[dict[str, Any]]]:
     key = command_key_or_error(idempotency_key)
-    with storage.mutation() as (state, conn):
+    with storage.mutation(auto_broadcast=False) as (state, conn):
         existing = conn.execute(
             "SELECT status_code, response_json FROM processed_commands WHERE actor_scope=? AND command_key=?",
             (auth.actor_scope, key),
@@ -587,7 +639,10 @@ def public_parent(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def public_child(item: dict[str, Any]) -> dict[str, Any]:
-    return {k: item.get(k) for k in ("id", "displayName", "shortName", "login", "timezone", "dailyFocusLimit", "status", "createdAt", "lastSeenAt")}
+    result = {k: item.get(k) for k in ("id", "displayName", "shortName", "login", "timezone", "dailyFocusLimit", "status", "revision", "createdAt", "lastSeenAt")}
+    result["passwordConfigured"] = bool(item.get("passwordHash"))
+    result["accountStatus"] = "ARCHIVED" if item.get("status") == "ARCHIVED" else ("ACTIVE" if item.get("passwordHash") else "PASSWORD_PENDING")
+    return result
 
 
 def progress_dto(state: dict[str, Any], child_id: str) -> dict[str, Any]:
@@ -696,6 +751,7 @@ def create_child_records(
         "householdId": household_id,
         "messages": [],
         "read": {"PARENT": None, "CHILD": None},
+        "delivered": {"PARENT": None, "CHILD": None},
         "createdAt": iso_now(),
     }
     return child_id
@@ -1077,13 +1133,33 @@ def serialize_goal(state: dict[str, Any], goal: dict[str, Any], include_private:
 
 
 app = FastAPI(title="Следующий шаг", version="1.0.0")
+allowed_origins = [WEB_ORIGIN]
+if APP_ENV != "production":
+    allowed_origins.extend(["http://localhost:8000", "http://127.0.0.1:8000"])
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[WEB_ORIGIN, "http://localhost:8000", "http://127.0.0.1:8000"],
+    allow_origins=list(dict.fromkeys(allowed_origins)),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next: Callable[..., Any]) -> Response:
+    request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    request.state.request_id = request_id
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; connect-src 'self' ws: wss:; "
+        "font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    )
+    return response
 
 
 @app.exception_handler(AppError)
@@ -1095,7 +1171,7 @@ async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
             "code": exc.code,
             "message": exc.message,
             "fieldErrors": exc.field_errors,
-            "requestId": request.headers.get("x-request-id") or uuid.uuid4().hex,
+            "requestId": getattr(request.state, "request_id", None) or uuid.uuid4().hex,
         },
     )
 
@@ -1114,7 +1190,7 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
             "code": "VALIDATION_ERROR",
             "message": "Проверьте поля формы.",
             "fieldErrors": fields,
-            "requestId": request.headers.get("x-request-id") or uuid.uuid4().hex,
+            "requestId": getattr(request.state, "request_id", None) or uuid.uuid4().hex,
         },
     )
 
@@ -1490,12 +1566,16 @@ def seed_demo(force: bool = False) -> dict[str, str]:
 
 @app.on_event("startup")
 async def startup_seed() -> None:
-    seed_demo()
+    if DEMO_MODE:
+        seed_demo()
+    with storage.mutation() as (state, _):
+        ensure_active_series_windows(state)
 
 
 @app.post("/api/dev/reset-demo")
-async def reset_demo() -> dict[str, Any]:
-    if os.getenv("NEXT_STEP_ALLOW_RESET", "1") != "1":
+async def reset_demo(request: Request) -> dict[str, Any]:
+    client_host = request.client.host if request.client else ""
+    if not DEMO_MODE or os.getenv("NEXT_STEP_ALLOW_RESET", "0") != "1" or client_host not in {"127.0.0.1", "::1", "localhost"}:
         raise AppError(403, "FORBIDDEN", "Сброс демо отключён.")
     storage.reset()
     for child in UPLOADS_DIR.iterdir():
@@ -1510,6 +1590,7 @@ async def reset_demo() -> dict[str, Any]:
 # --- Authentication and household -------------------------------------------------
 
 LOGIN_ATTEMPTS: dict[str, list[datetime]] = {}
+RATE_LIMIT_BUCKETS: dict[str, list[datetime]] = {}
 
 
 def check_rate_limit(key: str, limit: int = 5, window_minutes: int = 10) -> None:
@@ -1528,6 +1609,15 @@ def clear_attempts(key: str) -> None:
     LOGIN_ATTEMPTS.pop(key, None)
 
 
+def consume_rate_limit(key: str, limit: int, window_minutes: int = 10) -> None:
+    now = utc_now()
+    bucket = [item for item in RATE_LIMIT_BUCKETS.get(key, []) if now - item < timedelta(minutes=window_minutes)]
+    if len(bucket) >= limit:
+        raise AppError(429, "RATE_LIMITED", "Слишком много запросов. Попробуйте позже.")
+    bucket.append(now)
+    RATE_LIMIT_BUCKETS[key] = bucket
+
+
 def auth_json_response(payload: dict[str, Any], status_code: int = 200) -> JSONResponse:
     response = JSONResponse(payload, status_code=status_code)
     token = payload.get("token")
@@ -1537,14 +1627,15 @@ def auth_json_response(payload: dict[str, Any], status_code: int = 200) -> JSONR
             token,
             httponly=True,
             samesite="lax",
-            secure=False,
-            max_age=SESSION_DAYS * 24 * 60 * 60,
+            secure=COOKIE_SECURE,
+            max_age=max(1, int(((parse_iso(payload.get("expiresAt")) or utc_now()) - utc_now()).total_seconds())),
         )
     return response
 
 
 @app.post("/api/auth/register")
 async def register(request: Request, payload: dict[str, Any] = Body(...)) -> JSONResponse:
+    consume_rate_limit(f"register:{request.client.host if request.client else 'unknown'}", 10, 60)
     parent_name = trimmed(payload.get("parentName"), "parentName", 1, 60, True)
     email = valid_email(str(payload.get("email", "")))
     password = valid_password(str(payload.get("password", "")))
@@ -1749,6 +1840,7 @@ async def change_child_password(payload: dict[str, Any] = Body(...), auth: AuthC
 
 @app.post("/api/auth/child-password/setup")
 async def child_password_setup(request: Request, payload: dict[str, Any] = Body(...)) -> JSONResponse:
+    consume_rate_limit(f"password-setup:{request.client.host if request.client else 'unknown'}", 10, 30)
     raw_token = str(payload.get("token", ""))
     new_password = valid_password(str(payload.get("newPassword", "")), "newPassword")
     device_name = trimmed(payload.get("deviceName"), "deviceName", 1, 60, True)
@@ -1885,8 +1977,12 @@ async def archive_child(
     with storage.mutation() as (state, conn):
         child = ensure_child_access(state, auth, child_id)
         active = [cid for cid in state["households"][auth.household_id]["childIds"] if state["children"][cid].get("status") == "ACTIVE"]
-        if len(active) <= 1:
-            raise AppError(409, "LAST_ACTIVE_CHILD", "Нельзя архивировать последнего активного ребёнка.")
+        if len(active) <= 1 and payload.get("confirmLastActive") is not True:
+            raise AppError(
+                409,
+                "LAST_ACTIVE_CHILD",
+                "Это последний активный профиль. Повторите действие с дополнительным подтверждением.",
+            )
         child["status"] = "ARCHIVED"
         child["revision"] += 1
         for assignment in state["assignments"].values():
@@ -1917,6 +2013,7 @@ async def create_password_link(
     payload: dict[str, Any] = Body(default={}),
     auth: AuthContext = Depends(parent_only),
 ) -> dict[str, Any]:
+    consume_rate_limit(f"password-link:{auth.parent_id}", 10, 30)
     purpose = payload.get("purpose", "PASSWORD_RESET")
     if purpose not in {"INITIAL_SETUP", "PASSWORD_RESET"}:
         raise AppError(422, "VALIDATION_ERROR", "Некорректное назначение ссылки.")
@@ -1992,11 +2089,26 @@ async def revoke_child_device(child_id: str, session_id: int, auth: AuthContext 
 async def bootstrap(activeChildId: str | None = Query(default=None), auth: AuthContext = Depends(current_auth)) -> dict[str, Any]:
     state = storage.load()
     household = state["households"][auth.household_id]
+    notification_key = f"{auth.role}:{auth.parent_id or auth.child_id}"
+    unread_notifications = sum(1 for item in state["notifications"].get(notification_key, []) if not item.get("readAt"))
     if auth.role == "PARENT":
         children = [child_summary(state, cid) for cid in household["childIds"] if state["children"].get(cid, {}).get("status") == "ACTIVE"]
         child_id = activeChildId if activeChildId and any(c["id"] == activeChildId for c in children) else (children[0]["id"] if children else None)
         if not child_id:
-            raise AppError(404, "NOT_FOUND", "Нет активного детского профиля.")
+            return {
+                "session": {"role": auth.role, "parentId": auth.parent_id, "childId": None},
+                "role": auth.role,
+                "household": public_household(household),
+                "children": [],
+                "child": None,
+                "progress": {"xp": 0, "stars": 0, "level": 1, "percent": 0, "revision": 0},
+                "assignments": [],
+                "skills": [],
+                "streak": {"current": 0, "max": 0, "settings": {}},
+                "counts": {"pendingAssignments": 0, "pendingRuleRequests": 0, "pendingOrders": 0, "unreadChat": 0, "unreadNotifications": unread_notifications},
+                "revision": int(household.get("revision", 0)),
+                "serverTime": iso_now(),
+            }
     else:
         child_id = auth.child_id
         children = []
@@ -2026,7 +2138,7 @@ async def bootstrap(activeChildId: str | None = Query(default=None), auth: AuthC
             "max": state["progress"][child_id]["maxStreak"],
             "settings": state["progress"][child_id]["streakSettings"],
         },
-        "counts": {"pendingAssignments": pending, "pendingRuleRequests": pending_rules, "pendingOrders": pending_orders, "unreadChat": unread},
+        "counts": {"pendingAssignments": pending, "pendingRuleRequests": pending_rules, "pendingOrders": pending_orders, "unreadChat": unread, "unreadNotifications": unread_notifications},
         "revision": state["progress"][child_id]["revision"],
         "serverTime": iso_now(),
     }
@@ -2176,8 +2288,10 @@ async def list_goals(
     child_id: str,
     skillKey: str | None = Query(default=None),
     status: str | None = Query(default=None),
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
     auth: AuthContext = Depends(current_auth),
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
     state = storage.load()
     ensure_child_access(state, auth, child_id)
     result = []
@@ -2189,8 +2303,8 @@ async def list_goals(
         if status and goal.get("status") != status:
             continue
         result.append(serialize_goal(state, goal, auth.role == "PARENT"))
-    result.sort(key=lambda g: (g["status"], g["createdAt"]), reverse=True)
-    return result
+    result.sort(key=lambda g: (g["status"], g["createdAt"], g["id"]), reverse=True)
+    return cursor_page(result, cursor, limit)
 
 
 @app.post("/api/children/{child_id}/goals", status_code=201)
@@ -2300,6 +2414,9 @@ async def update_ladder(
         expected = payload.get("expectedRevision")
         if expected is not None and int(expected) != int(goal.get("revision", 0)):
             raise AppError(409, "REVISION_CONFLICT", "Лестница изменилась на другом устройстве.")
+        for field, minimum, maximum in [("name", 1, 80), ("description", 0, 1000), ("privateNote", 0, 1000)]:
+            if field in payload:
+                goal[field] = trimmed(payload.get(field), field, minimum, maximum, minimum > 0)
         raw_steps = payload.get("steps") or []
         if not 1 <= len(raw_steps) <= 20:
             raise AppError(422, "VALIDATION_ERROR", "Лестница должна содержать от 1 до 20 ступеней.")
@@ -2556,6 +2673,74 @@ def create_assignment_record(state: dict[str, Any], auth: AuthContext, data: dic
     return item
 
 
+def series_window_dates(series: dict[str, Any], window_start: date, window_end: date) -> list[str]:
+    template = series["template"]
+    recurrence = series.get("recurrence") or template.get("recurrence") or {"kind": "NONE"}
+    kind = recurrence.get("kind", "NONE")
+    if kind not in {"NONE", "DAILY", "WEEKDAYS", "WEEKLY", "CUSTOM"}:
+        raise AppError(422, "VALIDATION_ERROR", "Некорректный вид повторения.")
+    try:
+        anchor = date.fromisoformat(str(template["dueDate"]))
+        until = date.fromisoformat(str(recurrence.get("untilDate") or template["dueDate"]))
+    except (KeyError, ValueError):
+        raise AppError(422, "VALIDATION_ERROR", "Некорректная дата повторения.")
+    if until < anchor or (until - anchor).days > 366:
+        raise AppError(422, "VALIDATION_ERROR", "Повторение должно завершаться в течение 366 дней.")
+    try:
+        weekdays = {int(value) for value in recurrence.get("weekdays", [])}
+    except (TypeError, ValueError):
+        raise AppError(422, "VALIDATION_ERROR", "Некорректный день недели.")
+    if kind == "CUSTOM" and not weekdays:
+        raise AppError(422, "VALIDATION_ERROR", "Выберите хотя бы один день недели.")
+    if any(value < 0 or value > 6 for value in weekdays):
+        raise AppError(422, "VALIDATION_ERROR", "Некорректный день недели.")
+
+    start = max(anchor, window_start)
+    end = min(until, window_end)
+    result: list[str] = []
+    current = start
+    while current <= end:
+        include = (
+            (kind == "NONE" and current == anchor)
+            or kind == "DAILY"
+            or (kind == "WEEKDAYS" and current.weekday() < 5)
+            or (kind == "WEEKLY" and (current - anchor).days % 7 == 0)
+            or (kind == "CUSTOM" and current.weekday() in weekdays)
+        )
+        if include:
+            result.append(current.isoformat())
+        current += timedelta(days=1)
+    return result
+
+
+def ensure_active_series_windows(state: dict[str, Any]) -> int:
+    created_count = 0
+    for series in state["series"].values():
+        if series.get("status") != "ACTIVE":
+            continue
+        child_id = series["childProfileId"]
+        today = date.fromisoformat(family_today(state, series["householdId"], child_id))
+        dates = series_window_dates(series, today, today + timedelta(days=30))
+        existing_dates = {
+            item.get("dueDate")
+            for item in state["assignments"].values()
+            if item.get("seriesId") == series["id"]
+        }
+        parent_id = series.get("creatorParentId") or next(
+            (item.get("creatorParentId") for item in state["assignments"].values() if item.get("seriesId") == series["id"] and item.get("creatorParentId")),
+            None,
+        )
+        series_auth = AuthContext("PARENT", series["householdId"], parent_id=parent_id)
+        for due_date in dates:
+            if due_date in existing_dates:
+                continue
+            item = create_assignment_record(state, series_auth, series["template"], due_date, series["id"])
+            event = add_event(state, series["householdId"], "ASSIGNMENT_CREATED", child_id, {"assignmentId": item["id"], "title": item["title"]}, "SYSTEM")
+            notify(state, f"CHILD:{child_id}", event, "Новое повторяющееся задание", item["title"], f"/child/today/{item['id']}")
+            created_count += 1
+    return created_count
+
+
 @app.get("/api/assignments")
 async def list_assignments(
     childId: str | None = Query(default=None),
@@ -2564,8 +2749,12 @@ async def list_assignments(
     status: str | None = Query(default=None),
     skillKey: str | None = Query(default=None),
     type: str | None = Query(default=None),
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
     auth: AuthContext = Depends(current_auth),
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
+    with storage.mutation() as (series_state, _):
+        ensure_active_series_windows(series_state)
     state = storage.load()
     child_id = auth.child_id if auth.role == "CHILD" else childId
     if not child_id:
@@ -2588,8 +2777,8 @@ async def list_assignments(
             continue
         result.append(assignment_dto(state, item, auth.role == "PARENT"))
     status_order = {"OPEN": 0, "RETURNED": 0, "SUBMITTED": 1, "APPROVED": 2, "DECLINED": 3, "SKIPPED": 4, "CANCELLED": 5}
-    result.sort(key=lambda item: (item.get("dueDate"), item.get("dueTime") or "99:99", status_order.get(item.get("status"), 9), item.get("createdAt")))
-    return result
+    result.sort(key=lambda item: (item.get("dueDate"), item.get("dueTime") or "99:99", status_order.get(item.get("status"), 9), item.get("createdAt"), item.get("id")))
+    return cursor_page(result, cursor, limit)
 
 
 @app.post("/api/assignments", status_code=201)
@@ -2607,6 +2796,7 @@ async def create_assignment(
                 "id": series_id,
                 "householdId": auth.household_id,
                 "childProfileId": data["childProfileId"],
+                "creatorParentId": auth.parent_id,
                 "template": {k: v for k, v in data.items() if k not in {"occurrenceDates", "saveAsTemplate", "templateName"}},
                 "recurrence": data["recurrence"],
                 "status": "ACTIVE",
@@ -2678,7 +2868,16 @@ async def update_assignment(
                 raise AppError(422, "VALIDATION_ERROR", "Некорректная дата.", {"dueDate": "Некорректная дата"})
             item["dueDate"] = str(payload["dueDate"])
         if "dueTime" in payload:
-            item["dueTime"] = payload.get("dueTime") or None
+            due_time = payload.get("dueTime") or None
+            if due_time and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", str(due_time)):
+                raise AppError(422, "VALIDATION_ERROR", "Введите время в формате ЧЧ:ММ.", {"dueTime": "Некорректное время"})
+            item["dueTime"] = due_time
+        if "estimateMinutes" in payload:
+            item["estimateMinutes"] = int_range(payload.get("estimateMinutes"), "estimateMinutes", 1, 240) if payload.get("estimateMinutes") not in (None, "") else None
+        if "priority" in payload:
+            if payload["priority"] not in {"LOW", "NORMAL", "HIGH"}:
+                raise AppError(422, "VALIDATION_ERROR", "Некорректный приоритет.")
+            item["priority"] = payload["priority"]
         if "xpReward" in payload:
             item["xpReward"] = int_range(payload.get("xpReward"), "xpReward", 1, 500)
         if "starsReward" in payload:
@@ -2992,14 +3191,22 @@ async def assignment_submissions(assignment_id: str, auth: AuthContext = Depends
 
 
 @app.get("/api/assignment-series")
-async def list_series(childId: str, includeArchived: bool = Query(False), auth: AuthContext = Depends(parent_only)) -> list[dict[str, Any]]:
+async def list_series(
+    childId: str,
+    includeArchived: bool = Query(False),
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
+    auth: AuthContext = Depends(parent_only),
+) -> dict[str, Any]:
     state = storage.load()
     ensure_child_access(state, auth, childId)
-    return [
+    result = [
         series
         for series in state["series"].values()
         if series.get("childProfileId") == childId and (includeArchived or series.get("status") != "ARCHIVED")
     ]
+    result.sort(key=lambda item: (item.get("createdAt", ""), item.get("id", "")), reverse=True)
+    return cursor_page(result, cursor, limit)
 
 
 @app.patch("/api/assignment-series/{series_id}")
@@ -3017,15 +3224,35 @@ async def update_series(
         if expected is not None and int(expected) != int(series.get("revision", 0)):
             raise AppError(409, "REVISION_CONFLICT", "Серия изменилась.")
         template = series["template"]
-        for field in ("title", "details", "completionCriterion", "dueTime", "priority", "xpReward", "starsReward"):
-            if field in payload:
-                template[field] = payload[field]
+        if "title" in payload:
+            template["title"] = trimmed(payload.get("title"), "title", 1, 120, True)
+        if "details" in payload:
+            template["details"] = trimmed(payload.get("details"), "details", 0, 1000, False)
+        if "completionCriterion" in payload:
+            template["completionCriterion"] = trimmed(payload.get("completionCriterion"), "completionCriterion", 1, 500, True)
+        if "dueTime" in payload:
+            due_time = payload.get("dueTime") or None
+            if due_time and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", str(due_time)):
+                raise AppError(422, "VALIDATION_ERROR", "Введите время в формате ЧЧ:ММ.", {"dueTime": "Некорректное время"})
+            template["dueTime"] = due_time
+        if "priority" in payload:
+            if payload["priority"] not in {"LOW", "NORMAL", "HIGH"}:
+                raise AppError(422, "VALIDATION_ERROR", "Некорректный приоритет.")
+            template["priority"] = payload["priority"]
+        if "xpReward" in payload:
+            template["xpReward"] = int_range(payload.get("xpReward"), "xpReward", 1, 500)
+        if "starsReward" in payload:
+            template["starsReward"] = int_range(payload.get("starsReward"), "starsReward", 1, 100)
         if "recurrence" in payload:
             series["recurrence"] = payload["recurrence"]
             template["recurrence"] = payload["recurrence"]
         changed = 0
         scope = payload.get("scope", "FUTURE")
+        if scope not in {"FUTURE", "ALL"}:
+            raise AppError(422, "VALIDATION_ERROR", "Некорректная область изменения серии.")
         today = family_today(state, auth.household_id, series["childProfileId"])
+        today_date = date.fromisoformat(today)
+        desired_dates = set(series_window_dates(series, today_date, today_date + timedelta(days=30)))
         for assignment in state["assignments"].values():
             if assignment.get("seriesId") != series_id:
                 continue
@@ -3033,12 +3260,39 @@ async def update_series(
                 continue
             if scope == "FUTURE" and assignment.get("dueDate") < today:
                 continue
+            if "recurrence" in payload and assignment.get("dueDate") >= today and assignment.get("dueDate") not in desired_dates:
+                assignment["status"] = "CANCELLED"
+                assignment["terminalReason"] = "SERIES_SCHEDULE_CHANGED"
+                assignment["revision"] += 1
+                assignment["updatedAt"] = iso_now()
+                changed += 1
+                continue
             for field in ("title", "details", "completionCriterion", "dueTime", "priority", "xpReward", "starsReward"):
                 if field in payload:
-                    assignment[field] = payload[field]
+                    assignment[field] = template[field]
             assignment["revision"] += 1
             assignment["updatedAt"] = iso_now()
             changed += 1
+        if "recurrence" in payload:
+            existing_by_date = {
+                item.get("dueDate"): item
+                for item in state["assignments"].values()
+                if item.get("seriesId") == series_id
+            }
+            series_auth = AuthContext("PARENT", auth.household_id, parent_id=series.get("creatorParentId") or auth.parent_id)
+            for due_date in sorted(desired_dates):
+                existing_item = existing_by_date.get(due_date)
+                if existing_item:
+                    if existing_item.get("status") == "CANCELLED" and existing_item.get("terminalReason") == "SERIES_SCHEDULE_CHANGED":
+                        existing_item["status"] = "OPEN"
+                        existing_item["terminalReason"] = None
+                        existing_item["revision"] += 1
+                        existing_item["updatedAt"] = iso_now()
+                        changed += 1
+                    continue
+                created = create_assignment_record(state, series_auth, template, due_date, series_id)
+                add_event(state, auth.household_id, "ASSIGNMENT_CREATED", series["childProfileId"], {"assignmentId": created["id"], "title": created["title"]}, "PARENT")
+                changed += 1
         series["revision"] += 1
         add_event(state, auth.household_id, "ASSIGNMENT_SERIES_UPDATED", series["childProfileId"], {"seriesId": series_id, "changed": changed}, "PARENT")
         return 200, {"series": series, "changedCount": changed}
@@ -3534,8 +3788,10 @@ async def list_violations(
     childId: str | None = Query(default=None),
     status: str | None = Query(default=None),
     targetRole: str | None = Query(default=None),
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
     auth: AuthContext = Depends(current_auth),
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
     state = storage.load()
     child_id = auth.child_id if auth.role == "CHILD" else childId
     if not child_id:
@@ -3554,8 +3810,8 @@ async def list_violations(
             safe.pop("snapshot", None)
         safe["files"] = [file_dto(state["files"][fid]) for fid in item.get("fileIds", []) if fid in state["files"]]
         result.append(safe)
-    result.sort(key=lambda item: item.get("createdAt"), reverse=True)
-    return result
+    result.sort(key=lambda item: (item.get("createdAt", ""), item.get("id", "")), reverse=True)
+    return cursor_page(result, cursor, limit)
 
 
 @app.post("/api/rule-violations/{violation_id}/approve")
@@ -3945,8 +4201,10 @@ async def purchase_store_item(
 async def list_orders(
     childId: str | None = Query(default=None),
     status: str | None = Query(default=None),
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
     auth: AuthContext = Depends(current_auth),
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
     state = storage.load()
     child_id = auth.child_id if auth.role == "CHILD" else childId
     if not child_id:
@@ -3959,8 +4217,8 @@ async def list_orders(
         if status and order.get("status") != status:
             continue
         result.append(order)
-    result.sort(key=lambda item: item.get("createdAt"), reverse=True)
-    return result
+    result.sort(key=lambda item: (item.get("createdAt", ""), item.get("id", "")), reverse=True)
+    return cursor_page(result, cursor, limit)
 
 
 @app.get("/api/store/orders/{order_id}")
@@ -4395,13 +4653,52 @@ def file_dto(item: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def can_access_file(state: dict[str, Any], auth: AuthContext, item: dict[str, Any]) -> bool:
+    if item.get("householdId") != auth.household_id:
+        return False
+    if auth.role == "PARENT":
+        return True
+    if item.get("status") == "TEMPORARY":
+        return item.get("ownerChildId") == auth.child_id
+    if item.get("status") != "ATTACHED":
+        return False
+    if item.get("ownerChildId") == auth.child_id:
+        return True
+
+    attached_to = str(item.get("attachedTo") or "")
+    parts = attached_to.split(":")
+    kind = parts[0] if parts else ""
+    if kind == "skill" and len(parts) >= 2:
+        return parts[1] == auth.child_id
+    if kind in {"store-item", "artifact"}:
+        return True
+    if kind == "character" and len(parts) >= 2:
+        return parts[1] == auth.child_id
+    if kind == "assignment" and len(parts) >= 2:
+        assignment = state["assignments"].get(parts[1])
+        return bool(assignment and assignment.get("childProfileId") == auth.child_id)
+    if kind == "message" and len(parts) >= 2:
+        message_id = parts[1]
+        return any(
+            conversation.get("childProfileId") == auth.child_id
+            and any(message.get("id") == message_id for message in conversation.get("messages", []))
+            for conversation in state["conversations"].values()
+        )
+    if kind == "violation" and len(parts) >= 2:
+        violation = state["violations"].get(parts[1])
+        return bool(violation and violation.get("childProfileId") == auth.child_id)
+    return False
+
+
 @app.post("/api/files", status_code=201)
 async def upload_file(
+    request: Request,
     purpose: str = Form(...),
     file: UploadFile = File(...),
     clientId: str | None = Form(default=None),
     auth: AuthContext = Depends(current_auth),
 ) -> dict[str, Any]:
+    consume_rate_limit(f"upload:{auth.actor_scope}", 120, 10)
     if purpose not in ALLOWED_PURPOSES:
         raise AppError(422, "VALIDATION_ERROR", "Некорректное назначение файла.")
     original_name = Path(file.filename or "file").name
@@ -4481,7 +4778,7 @@ async def upload_file(
 async def get_file_metadata(file_id: str, auth: AuthContext = Depends(current_auth)) -> dict[str, Any]:
     state = storage.load()
     item = state["files"].get(file_id)
-    if not item or item.get("householdId") != auth.household_id:
+    if not item or not can_access_file(state, auth, item):
         raise AppError(404, "NOT_FOUND", "Файл не найден.")
     return file_dto(item)
 
@@ -4494,7 +4791,7 @@ async def get_file_content(
 ) -> FileResponse:
     state = storage.load()
     item = state["files"].get(file_id)
-    if not item or item.get("householdId") != auth.household_id:
+    if not item or not can_access_file(state, auth, item):
         raise AppError(404, "NOT_FOUND", "Файл не найден.")
     if variant == "original":
         path = Path(item["originalPath"])
@@ -4571,7 +4868,31 @@ def conversation_unread_count(conversation: dict[str, Any], role: str) -> int:
     return count
 
 
-def safe_message(state: dict[str, Any], message: dict[str, Any], auth: AuthContext) -> dict[str, Any]:
+def message_cursor_reaches(conversation: dict[str, Any], cursor_id: str | None, message_id: str) -> bool:
+    if not cursor_id:
+        return False
+    ids = [item["id"] for item in conversation.get("messages", [])]
+    try:
+        return ids.index(cursor_id) >= ids.index(message_id)
+    except ValueError:
+        return False
+
+
+def message_delivery_status(conversation: dict[str, Any], message: dict[str, Any]) -> str:
+    recipient_role = "CHILD" if message.get("authorRole") == "PARENT" else "PARENT"
+    if message_cursor_reaches(conversation, conversation.get("read", {}).get(recipient_role), message["id"]):
+        return "READ"
+    if message_cursor_reaches(conversation, conversation.get("delivered", {}).get(recipient_role), message["id"]):
+        return "DELIVERED"
+    return "SENT"
+
+
+def safe_message(
+    state: dict[str, Any],
+    message: dict[str, Any],
+    auth: AuthContext,
+    conversation: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if message.get("hiddenAt") and auth.role == "CHILD":
         return {
             "id": message["id"],
@@ -4584,12 +4905,14 @@ def safe_message(state: dict[str, Any], message: dict[str, Any], auth: AuthConte
             "deletedAt": message.get("deletedAt"),
             "hiddenAt": message.get("hiddenAt"),
             "createdAt": message["createdAt"],
+            "deliveryStatus": message_delivery_status(conversation, message) if conversation else "SENT",
         }
     result = dict(message)
     if message.get("deletedAt"):
         result["text"] = "Сообщение удалено"
         result["fileIds"] = []
     result["files"] = [file_dto(state["files"][fid]) for fid in result.get("fileIds", []) if fid in state["files"]]
+    result["deliveryStatus"] = message_delivery_status(conversation, message) if conversation else "SENT"
     return result
 
 
@@ -4608,7 +4931,7 @@ async def list_conversations(auth: AuthContext = Depends(current_auth)) -> list[
                     "childProfileId": child_id,
                     "title": child["displayName"],
                     "unread": conversation_unread_count(conversation, auth.role),
-                    "lastMessage": safe_message(state, conversation["messages"][-1], auth) if conversation["messages"] else None,
+                    "lastMessage": safe_message(state, conversation["messages"][-1], auth, conversation) if conversation["messages"] else None,
                 }
             )
     return result
@@ -4622,24 +4945,62 @@ def conversation_for_id(state: dict[str, Any], conversation_id: str) -> dict[str
 async def get_messages(
     conversation_id: str,
     before: str | None = Query(default=None),
+    after: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=100),
     auth: AuthContext = Depends(current_auth),
 ) -> dict[str, Any]:
-    state = storage.load()
-    conversation = conversation_for_id(state, conversation_id)
-    if not conversation:
-        raise AppError(404, "NOT_FOUND", "Чат не найден.")
-    ensure_child_access(state, auth, conversation["childProfileId"])
-    messages = conversation["messages"]
-    if before:
-        idx = next((i for i, message in enumerate(messages) if message["id"] == before), len(messages))
-        messages = messages[:idx]
-    page = messages[-limit:]
-    return {
-        "items": [safe_message(state, message, auth) for message in page],
-        "nextBefore": page[0]["id"] if len(messages) > len(page) and page else None,
-        "unread": conversation_unread_count(conversation, auth.role),
-    }
+    if before and after:
+        raise AppError(422, "VALIDATION_ERROR", "Используйте только один cursor сообщений.")
+    with storage.mutation() as (state, conn):
+        conversation = conversation_for_id(state, conversation_id)
+        if not conversation:
+            raise AppError(404, "NOT_FOUND", "Чат не найден.")
+        ensure_child_access(state, auth, conversation["childProfileId"])
+        all_messages = conversation["messages"]
+        visible_messages = all_messages
+        next_before = None
+        next_after = None
+        if before:
+            idx = next((i for i, message in enumerate(all_messages) if message["id"] == before), None)
+            if idx is None:
+                raise AppError(422, "VALIDATION_ERROR", "Cursor сообщений устарел.")
+            visible_messages = all_messages[:idx]
+            page = visible_messages[-limit:]
+            next_before = page[0]["id"] if len(visible_messages) > len(page) and page else None
+        elif after:
+            idx = next((i for i, message in enumerate(all_messages) if message["id"] == after), None)
+            if idx is None:
+                raise AppError(422, "VALIDATION_ERROR", "Cursor сообщений устарел.")
+            visible_messages = all_messages[idx + 1 :]
+            page = visible_messages[:limit]
+            next_after = page[-1]["id"] if len(visible_messages) > len(page) and page else None
+        else:
+            page = visible_messages[-limit:]
+            next_before = page[0]["id"] if len(visible_messages) > len(page) and page else None
+
+        if page:
+            delivered = conversation.setdefault("delivered", {"PARENT": None, "CHILD": None})
+            current = delivered.get(auth.role)
+            ids = [message["id"] for message in all_messages]
+            last_id = page[-1]["id"]
+            if not current or current not in ids or ids.index(last_id) > ids.index(current):
+                delivered[auth.role] = last_id
+                add_event(
+                    state,
+                    auth.household_id,
+                    "CHAT_DELIVERY_UPDATED",
+                    conversation["childProfileId"],
+                    {"conversationId": conversation_id, "role": auth.role, "lastDeliveredMessageId": last_id},
+                    auth.role,
+                )
+        return {
+            "items": [safe_message(state, message, auth, conversation) for message in page],
+            "nextBefore": next_before,
+            "nextAfter": next_after,
+            "unread": conversation_unread_count(conversation, auth.role),
+            "readReceipts": dict(conversation.get("read", {})),
+            "deliveryReceipts": dict(conversation.get("delivered", {})),
+        }
 
 
 @app.post("/api/conversations/{conversation_id}/messages", status_code=201)
@@ -4667,7 +5028,7 @@ async def create_message(
             None,
         )
         if existing:
-            return 200, safe_message(state, existing, auth)
+            return 200, safe_message(state, existing, auth, conversation)
         text = trimmed(payload.get("text"), "text", 0, 2000, False)
         file_ids = [str(x) for x in payload.get("fileIds", [])]
         if not text and not file_ids:
@@ -4714,7 +5075,7 @@ async def create_message(
                 notify(state, f"PARENT:{parent_id}", event, "Новое сообщение", text[:90] or "Файл", "/parent/chat")
         else:
             notify(state, f"CHILD:{conversation['childProfileId']}", event, "Новое сообщение", text[:90] or "Файл", "/child/chat")
-        return 201, safe_message(state, message, auth)
+        return 201, safe_message(state, message, auth, conversation)
     status_code, result, events = run_command(auth, f"chat-message:{conversation_id}", effective_key, handler)
     await broadcast_events(events)
     return JSONResponse(result, status_code=status_code)
@@ -4736,9 +5097,10 @@ async def mark_conversation_read(
         if last_id not in ids:
             raise AppError(422, "VALIDATION_ERROR", "Сообщение не найдено в чате.")
         current = conversation["read"].get(auth.role)
-        if current and ids.index(last_id) < ids.index(current):
+        if current and ids.index(last_id) <= ids.index(current):
             return {"lastReadMessageId": current, "unread": conversation_unread_count(conversation, auth.role)}
         conversation["read"][auth.role] = last_id
+        conversation.setdefault("delivered", {"PARENT": None, "CHILD": None})[auth.role] = last_id
         add_event(state, auth.household_id, "CHAT_READ_UPDATED", conversation["childProfileId"], {"conversationId": conversation_id, "role": auth.role, "lastReadMessageId": last_id}, auth.role)
         return {"lastReadMessageId": last_id, "unread": 0}
 
@@ -4759,7 +5121,7 @@ async def delete_message(message_id: str, auth: AuthContext = Depends(current_au
         message["deletedAt"] = iso_now()
         message["text"] = ""
         event = add_event(state, auth.household_id, "CHAT_MESSAGE_DELETED", conversation["childProfileId"], {"messageId": message_id}, auth.role)
-        return safe_message(state, message, auth)
+        return safe_message(state, message, auth, conversation)
 
 
 @app.post("/api/messages/{message_id}/hide")
@@ -4773,20 +5135,23 @@ async def hide_message(message_id: str, payload: dict[str, Any] = Body(...), aut
         message["hiddenAt"] = iso_now()
         message["hiddenReason"] = trimmed(payload.get("reason"), "reason", 1, 500, True)
         add_event(state, auth.household_id, "CHAT_MESSAGE_HIDDEN", conversation["childProfileId"], {"messageId": message_id}, "PARENT")
-        return safe_message(state, message, auth)
+        return safe_message(state, message, auth, conversation)
 
 
 @app.get("/api/notifications")
 async def get_notifications(
     unreadOnly: bool = Query(False),
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
     auth: AuthContext = Depends(current_auth),
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
     state = storage.load()
     key = f"{auth.role}:{auth.parent_id or auth.child_id}"
     items = state["notifications"].get(key, [])
     if unreadOnly:
         items = [item for item in items if not item.get("readAt")]
-    return list(reversed(items[-100:]))
+    result = list(reversed(items))
+    return cursor_page(result, cursor, limit)
 
 
 @app.post("/api/notifications/{notification_id}/read")
@@ -4898,10 +5263,16 @@ async def progress_dashboard(
 
 
 @app.get("/api/children/{child_id}/achievements")
-async def achievements(child_id: str, auth: AuthContext = Depends(current_auth)) -> list[dict[str, Any]]:
+async def achievements(
+    child_id: str,
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
+    auth: AuthContext = Depends(current_auth),
+) -> dict[str, Any]:
     state = storage.load()
     ensure_child_access(state, auth, child_id)
-    return sorted(state["achievements"].get(child_id, []), key=lambda item: item["unlockedAt"], reverse=True)
+    result = sorted(state["achievements"].get(child_id, []), key=lambda item: (item["unlockedAt"], item["key"]), reverse=True)
+    return cursor_page(result, cursor, limit, "key")
 
 
 @app.get("/api/children/{child_id}/events")
@@ -4911,9 +5282,10 @@ async def child_events(
     skillKey: str | None = Query(default=None),
     dateFrom: str | None = Query(default=None),
     dateTo: str | None = Query(default=None),
-    limit: int = Query(default=100, ge=1, le=100),
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
     auth: AuthContext = Depends(current_auth),
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
     state = storage.load()
     ensure_child_access(state, auth, child_id)
     result = []
@@ -4940,14 +5312,12 @@ async def child_events(
             "revision": event.get("revision"),
         }
         result.append(safe)
-        if len(result) >= limit:
-            break
-    return result
+    return cursor_page(result, cursor, limit, "eventId")
 
 
 @app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)) -> None:
-    row = get_session_by_token(token)
+async def websocket_endpoint(websocket: WebSocket) -> None:
+    row = get_session_by_token(websocket.cookies.get("ns_session"))
     if not row:
         await websocket.close(code=4401)
         return
@@ -4966,7 +5336,10 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)) -> N
 
 
 @app.get("/api/dev/demo-credentials")
-async def demo_credentials() -> dict[str, Any]:
+async def demo_credentials(request: Request) -> dict[str, Any]:
+    client_host = request.client.host if request.client else ""
+    if not DEMO_MODE or client_host not in {"127.0.0.1", "::1", "localhost"}:
+        raise AppError(404, "NOT_FOUND", "Маршрут не найден.")
     return {
         "parent": {"email": "demo@luna.local", "password": "Parent12345"},
         "child": {"login": "murzala", "password": "Child12345"},
