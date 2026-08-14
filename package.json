@@ -1,0 +1,11 @@
+{
+  "name": "next-step-workspace",
+  "private": true,
+  "scripts": {
+    "dev:web": "pnpm --dir apps/web dev",
+    "build:web": "pnpm --dir apps/web build",
+    "typecheck:web": "pnpm --dir apps/web typecheck",
+    "test:web": "pnpm --dir apps/web test",
+    "generate:api": "pnpm --dir apps/web generate:api"
+  }
+}

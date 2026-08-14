@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: next_step
+      POSTGRES_USER: next_step
+      POSTGRES_PASSWORD: next_step
+    ports:
+      - "5432:5432"
+    volumes:
+      - next_step_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U next_step -d next_step"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  next_step_postgres:

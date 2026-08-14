@@ -11,6 +11,7 @@ os.environ["TOKEN_PEPPER"] = "test-only-pepper"
 os.environ["NEXT_STEP_DEMO_MODE"] = "0"
 
 import main  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
 
 class FileAccessTests(unittest.TestCase):
@@ -114,6 +115,31 @@ class ChatReceiptTests(unittest.TestCase):
         self.assertEqual("DELIVERED", main.message_delivery_status(conversation, message))
         conversation["read"]["CHILD"] = "m1"
         self.assertEqual("READ", main.message_delivery_status(conversation, message))
+
+
+class AuthenticationHttpTests(unittest.TestCase):
+    def setUp(self):
+        main.storage.reset()
+
+    def test_cookie_session_can_log_out_with_204(self):
+        with TestClient(main.app) as client:
+            registered = client.post("/api/auth/register", json={
+                "parentName": "Тестовый взрослый",
+                "email": "logout@example.test",
+                "password": "Password12345",
+                "householdName": "Тестовая семья",
+                "childName": "Ребёнок",
+                "childLogin": "logout-child",
+                "timezone": "UTC",
+                "privacyAccepted": True,
+                "rememberDevice": True,
+            })
+            self.assertEqual(201, registered.status_code, registered.text)
+            self.assertIn("ns_session", client.cookies)
+
+            logged_out = client.post("/api/auth/logout")
+            self.assertEqual(204, logged_out.status_code, logged_out.text)
+            self.assertNotIn("ns_session", client.cookies)
 
 
 if __name__ == "__main__":

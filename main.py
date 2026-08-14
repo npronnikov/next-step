@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Literal
+from typing import Any, Callable, Literal
 from zoneinfo import ZoneInfo
 
 from argon2 import PasswordHasher
@@ -44,8 +44,14 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 import qrcode
 
+from app.api.contracts import ChildCreateRequest, ChildLoginRequest, HouseholdUpdateRequest, ParentLoginRequest, RegisterRequest
+from app.core.errors import AppError, int_range, require, trimmed, valid_email, valid_login, valid_password
+from app.core.time import iso_now, parse_iso, utc_now
+from app.domain.progression import CHARACTER_LEVEL_THRESHOLDS, character_level, level_progress, skill_level
+
 ROOT = Path(__file__).resolve().parent
 STATIC_DIR = ROOT / "static"
+MODULAR_WEB_DIST = ROOT / "apps" / "web" / "dist"
 DB_PATH = Path(os.getenv("NEXT_STEP_DB", str(ROOT / "data" / "app.db")))
 UPLOADS_DIR = Path(os.getenv("UPLOADS_DIR", str(ROOT / "uploads")))
 TOKEN_PEPPER = os.getenv("TOKEN_PEPPER", "next-step-local-development-pepper")
@@ -74,26 +80,8 @@ SKILL_DEFAULTS: list[dict[str, Any]] = [
     {"key": "calm", "name": "Лес Спокойствия", "shortName": "Спокойствие", "description": "Распознавание нагрузки, пауза и саморегуляция.", "icon": "🍃", "color": "green"},
 ]
 SKILL_KEYS = {item["key"] for item in SKILL_DEFAULTS}
-CHARACTER_LEVEL_THRESHOLDS = [0, 100, 250, 450, 700, 1000, 1400, 1850, 2350, 2900]
 ARTIFACT_SLOTS = ["HEAD", "BACK", "HAND", "AURA", "COMPANION", "BACKGROUND"]
 ALLOWED_PURPOSES = {"ASSIGNMENT_EVIDENCE", "CHAT_ATTACHMENT", "RULE_VIOLATION_EVIDENCE", "GRAPHIC_ASSET"}
-
-
-def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def iso_now() -> str:
-    return utc_now().isoformat().replace("+00:00", "Z")
-
-
-def parse_iso(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
 
 
 def new_id(prefix: str) -> str:
@@ -112,33 +100,6 @@ def token_hash(token: str) -> str:
     return hashlib.sha256((TOKEN_PEPPER + token).encode("utf-8")).hexdigest()
 
 
-def character_level(xp: int) -> int:
-    xp = max(0, int(xp))
-    level = 1
-    for idx, threshold in enumerate(CHARACTER_LEVEL_THRESHOLDS, start=1):
-        if xp >= threshold:
-            level = idx
-    return min(level, 10)
-
-
-def level_progress(xp: int) -> dict[str, Any]:
-    level = character_level(xp)
-    if level >= 10:
-        return {"level": 10, "currentMin": 2900, "nextMin": None, "percent": 100}
-    current_min = CHARACTER_LEVEL_THRESHOLDS[level - 1]
-    next_min = CHARACTER_LEVEL_THRESHOLDS[level]
-    percent = max(0, min(100, round((xp - current_min) / (next_min - current_min) * 100)))
-    return {"level": level, "currentMin": current_min, "nextMin": next_min, "percent": percent}
-
-
-def skill_level(completed_goals: int, thresholds: Iterable[int]) -> int:
-    level = 0
-    for threshold in thresholds:
-        if completed_goals >= int(threshold):
-            level += 1
-    return min(level, 5)
-
-
 def family_today(state: dict[str, Any], household_id: str, child_id: str | None = None) -> str:
     tz_name = state["households"].get(household_id, {}).get("timezone", "UTC")
     if child_id:
@@ -148,67 +109,6 @@ def family_today(state: dict[str, Any], household_id: str, child_id: str | None 
     except Exception:
         tz = timezone.utc
     return datetime.now(tz).date().isoformat()
-
-
-class AppError(Exception):
-    def __init__(
-        self,
-        status_code: int,
-        code: str,
-        message: str,
-        field_errors: dict[str, str] | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.code = code
-        self.message = message
-        self.field_errors = field_errors or {}
-
-
-def require(condition: bool, status: int, code: str, message: str, field: str | None = None) -> None:
-    if not condition:
-        raise AppError(status, code, message, {field: message} if field else None)
-
-
-def trimmed(value: Any, field: str, min_len: int = 0, max_len: int | None = None, required: bool = False) -> str:
-    text = "" if value is None else str(value).strip()
-    if required and not text:
-        raise AppError(422, "VALIDATION_ERROR", "Проверьте поля формы.", {field: "Заполните поле"})
-    if text and len(text) < min_len:
-        raise AppError(422, "VALIDATION_ERROR", "Проверьте поля формы.", {field: f"Минимум {min_len} символов"})
-    if max_len is not None and len(text) > max_len:
-        raise AppError(422, "VALIDATION_ERROR", "Проверьте поля формы.", {field: f"Максимум {max_len} символов"})
-    return text
-
-
-def int_range(value: Any, field: str, minimum: int, maximum: int) -> int:
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        raise AppError(422, "VALIDATION_ERROR", "Проверьте поля формы.", {field: "Введите целое число"})
-    if number < minimum or number > maximum:
-        raise AppError(422, "VALIDATION_ERROR", "Проверьте поля формы.", {field: f"Допустимо от {minimum} до {maximum}"})
-    return number
-
-
-def valid_password(value: str, field: str = "password") -> str:
-    if not (10 <= len(value) <= 128) or not re.search(r"[A-Za-zА-Яа-я]", value) or not re.search(r"\d", value):
-        raise AppError(422, "VALIDATION_ERROR", "Проверьте поля формы.", {field: "10–128 символов, минимум одна буква и одна цифра"})
-    return value
-
-
-def valid_login(value: str, field: str = "login") -> str:
-    normalized = normalize_login(value)
-    if not re.fullmatch(r"[a-z0-9._-]{3,32}", normalized):
-        raise AppError(422, "VALIDATION_ERROR", "Проверьте поля формы.", {field: "3–32 латинских символа, цифры, точка, _ или -"})
-    return normalized
-
-
-def valid_email(value: str, field: str = "email") -> str:
-    normalized = normalize_email(value)
-    if len(normalized) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", normalized):
-        raise AppError(422, "VALIDATION_ERROR", "Проверьте поля формы.", {field: "Введите корректный email"})
-    return normalized
 
 
 def empty_state() -> dict[str, Any]:
@@ -1634,7 +1534,8 @@ def auth_json_response(payload: dict[str, Any], status_code: int = 200) -> JSONR
 
 
 @app.post("/api/auth/register")
-async def register(request: Request, payload: dict[str, Any] = Body(...)) -> JSONResponse:
+async def register(request: Request, body: RegisterRequest) -> JSONResponse:
+    payload = body.payload()
     consume_rate_limit(f"register:{request.client.host if request.client else 'unknown'}", 10, 60)
     parent_name = trimmed(payload.get("parentName"), "parentName", 1, 60, True)
     email = valid_email(str(payload.get("email", "")))
@@ -1688,7 +1589,8 @@ async def register(request: Request, payload: dict[str, Any] = Body(...)) -> JSO
 
 
 @app.post("/api/auth/login")
-async def parent_login(request: Request, payload: dict[str, Any] = Body(...)) -> JSONResponse:
+async def parent_login(request: Request, body: ParentLoginRequest) -> JSONResponse:
+    payload = body.payload()
     email = normalize_email(str(payload.get("email", "")))
     password = str(payload.get("password", ""))
     key = f"parent:{request.client.host if request.client else 'unknown'}:{email}"
@@ -1719,7 +1621,8 @@ async def parent_login(request: Request, payload: dict[str, Any] = Body(...)) ->
 
 
 @app.post("/api/auth/child-login")
-async def child_login(request: Request, payload: dict[str, Any] = Body(...)) -> JSONResponse:
+async def child_login(request: Request, body: ChildLoginRequest) -> JSONResponse:
+    payload = body.payload()
     login = normalize_login(str(payload.get("login", "")))
     password = str(payload.get("password", ""))
     key = f"child:{request.client.host if request.client else 'unknown'}:{login}"
@@ -1775,9 +1678,10 @@ async def auth_session(auth: AuthContext = Depends(current_auth)) -> dict[str, A
 
 
 @app.post("/api/auth/logout", status_code=204)
-async def logout(response: Response, auth: AuthContext = Depends(current_auth)) -> Response:
+async def logout(auth: AuthContext = Depends(current_auth)) -> Response:
     with storage.connect() as conn:
         conn.execute("UPDATE sessions SET revoked_at=? WHERE token_hash=?", (iso_now(), token_hash(auth.raw_token or "")))
+    response = Response(status_code=204)
     response.delete_cookie("ns_session")
     return response
 
@@ -1880,7 +1784,8 @@ async def get_household(auth: AuthContext = Depends(parent_only)) -> dict[str, A
 
 
 @app.patch("/api/household")
-async def update_household(payload: dict[str, Any] = Body(...), auth: AuthContext = Depends(parent_only)) -> dict[str, Any]:
+async def update_household(body: HouseholdUpdateRequest, auth: AuthContext = Depends(parent_only)) -> dict[str, Any]:
+    payload = body.payload(exclude_unset=True)
     with storage.mutation() as (state, conn):
         item = state["households"][auth.household_id]
         expected = payload.get("expectedRevision")
@@ -1913,7 +1818,8 @@ async def list_children(includeArchived: bool = Query(False), auth: AuthContext 
 
 
 @app.post("/api/children", status_code=201)
-async def create_child(payload: dict[str, Any] = Body(...), auth: AuthContext = Depends(parent_only)) -> dict[str, Any]:
+async def create_child(body: ChildCreateRequest, auth: AuthContext = Depends(parent_only)) -> dict[str, Any]:
+    payload = body.payload(exclude_unset=True)
     display_name = trimmed(payload.get("displayName"), "displayName", 1, 60, True)
     short_name = trimmed(payload.get("shortName"), "shortName", 0, 30, False)
     login = valid_login(str(payload.get("login", "")))
@@ -5347,6 +5253,17 @@ async def demo_credentials(request: Request) -> dict[str, Any]:
 
 
 app.mount("/assets", StaticFiles(directory=STATIC_DIR / "assets"), name="assets")
+app.mount("/v2/assets", StaticFiles(directory=MODULAR_WEB_DIST / "assets", check_dir=False), name="modular-web-assets")
+
+
+@app.get("/v2", response_class=HTMLResponse)
+@app.get("/v2/", response_class=HTMLResponse)
+@app.get("/v2/{path:path}", response_class=HTMLResponse)
+async def modular_web(path: str = "") -> FileResponse:
+    index_path = MODULAR_WEB_DIST / "index.html"
+    if not index_path.exists():
+        raise AppError(503, "FRONTEND_BUILD_MISSING", "Новый frontend ещё не собран. Выполните pnpm build:web.")
+    return FileResponse(index_path)
 
 
 @app.get("/", response_class=HTMLResponse)

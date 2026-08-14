@@ -435,7 +435,8 @@ function renderAuth(tab = 'parent', notice = '') {
     if (values.password !== values.passwordRepeat) return showFormErrors(formEl, { fieldErrors: { passwordRepeat: 'Пароли не совпадают' } });
     const submit = formEl.querySelector('[type="submit"]'); submit.disabled = true;
     try {
-      const result = await api('/auth/register', { method: 'POST', body: values });
+      const { passwordRepeat: _passwordRepeat, ...registerPayload } = values;
+      const result = await api('/auth/register', { method: 'POST', body: registerPayload });
       setToken(result.token, true); await loadSession(); navigate('more', true); renderShell(); toast('Семейное пространство создано.');
     } catch (error) { showFormErrors(formEl, error); } finally { submit.disabled = false; }
   });

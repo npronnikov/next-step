@@ -1,0 +1,5 @@
+Single-database Alembic environment for the normalized Next Step schema.
+
+The database URL comes from DATABASE_URL. When it is absent, development uses
+data/next_step_v2.db so migrations can be prepared without touching the legacy
+data/app.db file.
